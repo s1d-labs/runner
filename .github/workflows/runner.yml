@@ -103,11 +103,28 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/checkout@v6      # the family's own code: always a repo of the s1d-labs org
+        id: famco
+        continue-on-error: true          # private family repos can not be checked out without a token: the hub hands out their code
         with:
           repository: s1d-labs/${{ needs.plan.outputs.family }}
           ref: main
           path: family
           persist-credentials: false
+      - name: Family code from the hub (private family repos)
+        if: steps.famco.outcome != 'success'
+        env:
+          FAMILY: ${{ needs.plan.outputs.family }}
+          HUB: ${{ needs.plan.outputs.hub }}
+        run: |
+          # an OIDC token for the hub's audience; the hub serves the code only to this official workflow (job_workflow_ref)
+          tok=$(curl -sfS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$HUB" | python3 -c 'import sys, json; print(json.load(sys.stdin)["value"])')
+          rm -rf family && mkdir family
+          for i in 1 2 3 4 5; do
+            curl -sfS --max-time 900 -H "Authorization: Bearer $tok" -o /tmp/family.tar.gz "$HUB/api/v1/family-code/$FAMILY" && break
+            echo "family code: try $i failed"; sleep $((i * 20))
+          done
+          tar xzf /tmp/family.tar.gz -C family --strip-components=1 && rm -f /tmp/family.tar.gz
+          test -f family/scrape.json && echo "family $FAMILY: code from the hub"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
