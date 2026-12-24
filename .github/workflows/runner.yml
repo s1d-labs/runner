@@ -146,21 +146,12 @@ jobs:
           MAX_HOURS: ${{ needs.plan.outputs.max_hours }}
           SCRAPE_HUB_URL: ${{ needs.plan.outputs.hub }}
         run: |
-          mkdir -p logs
           pids=()
           for p in $(seq 0 $((PROCS - 1))); do
-            ( set -o pipefail
-              python -m runner.worker --family "$FAMILY" --family-dir family --job-index $((JOB * PROCS + p)) --total-jobs $((JOBS * PROCS)) \
-                --hub "$HUB" --max-hours "$MAX_HOURS" 2>&1 | tee "logs/worker-$p.log" ) &
+            ( python -m runner.worker --family "$FAMILY" --family-dir family --job-index $((JOB * PROCS + p)) --total-jobs $((JOBS * PROCS)) \
+                --hub "$HUB" --max-hours "$MAX_HOURS" 2>&1 ) &
             pids+=($!)
           done
           fail=0
           for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
           exit $fail
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: logs-${{ matrix.job }}
-          path: logs/
-          retention-days: 5
-          if-no-files-found: ignore
