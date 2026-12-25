@@ -1,4 +1,5 @@
-"""runner.yml: the run page is the only copy of the worker log. The workflow does not write worker output to a file and uploads nothing."""
+"""runner.yml: the run page is the only copy of the worker log. The workflow does not send worker output to a pipe or a file and has
+no upload-artifact step."""
 import re
 from pathlib import Path
 
@@ -24,9 +25,16 @@ def test_the_run_page_is_the_only_copy_of_the_worker_log():
 
 
 def test_a_second_copy_is_found():
-    text = WORKFLOW.read_text()
-    assert text.count("2>&1 ) &") == 1
-    for tail in ('2>&1 | tee "w.log" ) &', "> w.log 2>&1 ) &", "&> w.log ) &", ">> w.log ) &", "2>&1 ) > w.log &", "|& tee w.log ) &"):
-        assert problems(text.replace("2>&1 ) &", tail)), tail
-    assert problems(text.replace("pids=()", "exec > w.log\n          pids=()"))
+    text, worker = WORKFLOW.read_text(), "python -m runner.worker"
+    assert worker in text
+    for tail in ("2>&1 | tee w.log", "|& tee w.log", "| cat", "> w.log 2>&1", "&> w.log", ">> w.log", ">& w.log", "2> w.log", "> >(tee w.log)"):
+        assert problems(text.replace(worker, f"{worker} {tail}")), tail
+    assert problems(text.replace(worker, f"exec > w.log; {worker}"))
+    assert problems(text.replace(worker, "bash worker.sh"))   # no worker step to check: not a silent pass
     assert problems(text + "      - uses: actions/upload-artifact@v4\n")
+
+
+def test_harmless_forms_are_allowed():
+    text, worker = WORKFLOW.read_text(), "python -m runner.worker"
+    for tail in ("2>&1", "|| true", "> /dev/null", "2>/dev/null"):
+        assert problems(text.replace(worker, f"{worker} {tail}")) == [], tail
