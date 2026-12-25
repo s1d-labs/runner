@@ -47,7 +47,7 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
-## 0.11.0 (not released)
+## 0.13.0 (not released)
 
 - A call that the hub answers with 400, 409, 413 or 507 (bucket full) raises at once. Before, it was sent 4 times and raised after 15 s.
 - A body that cannot be encoded (NaN) raises `requests.exceptions.InvalidJSONError` at once, not after 15 s.
@@ -57,6 +57,20 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 - Test `getattr(e, "status", None)`, not the text and not `type(e) is RuntimeError`: that check no longer matches.
 - A scraper that catches the 507 of `upload_many()` and goes on to the next page no longer waits 15 s each time. It must stop itself, or
   it fails its items, and asks the site for pages that cannot be stored, faster than before.
+
+## 0.12.0 (not released)
+
+`upload_many()` keeps its connections to storage open and sends the files of one call in parallel. Same arguments, same results in the
+same order.
+
+- Before, every file opened a new TLS connection. Now all threads of a client share the open ones, also between calls.
+- In a call with several files, up to 3 helper threads (`HubClient.UPLOAD_HELPERS`, counted per client) work next to the calling thread.
+  A call with one file starts no thread. The files of one call have no fixed order; the same path given twice stays in order. A file over
+  8 MB goes alone, after the others.
+- After a 429, 500 or 503, calls with several files wait and go on with half the helpers. Each 100 good uploads bring one back.
+- When a file fails for good, the files not started yet are not sent; those under way are finished first, then the error is raised.
+- A 403 on a link older than 10 minutes gets a new link. A broken connection is retried at once the first time.
+- Code that replaced `requests.put` in a test to catch these uploads must replace `hub._storage.put` now.
 
 ## 0.10.0 (2026-11-12)
 
