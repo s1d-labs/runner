@@ -38,7 +38,7 @@ from collections import Counter
 
 import requests
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 __all__ = ["HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 

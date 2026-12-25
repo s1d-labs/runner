@@ -68,6 +68,8 @@ It reads `scrape.json`, runs `setup_family.py` against the stand-in, then runs o
 items (the hub reports "paused" for the first 5 seconds), and again on the same items. It reports PASS / WARN / FAIL per check: run
 started and closed, every claimed item completed, records stored, `n_http` / `t_http_s` reported, pause respected, exit when the
 queue is empty, calls accepted, stable record ids on the rerun. Exit code 1 if anything failed; details in `.scrape-check/`.
+In GitHub Actions a project with `proxy` / `geo` (for example `proxy="IN"`) whose site does not answer the runner is a SKIP with a warning
+and exit code 0: the scraper was not verified. `--require-site` runs the task anyway.
 Families without `setup_family.py`: `scrape-check --project P --task T --env K=V --item '{"key": ..., "payload": {...}}'`.
 The checker's own tests: `python -m pytest sdk/tests`.
 
