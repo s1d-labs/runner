@@ -1,5 +1,8 @@
+import datetime
 import hashlib
+import json
 import os
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -70,6 +73,31 @@ def test_failures_and_clears_travel_with_the_next_flush_and_survive_a_failed_sen
     c.flush()                                                                   # the retry carries the same items
     assert sent[1]["failures"] == [{"kind": "document", "key": "t1/report.pdf", "reason": "site refused", "detail": {"org_name": "DRDO"}}]
     assert sent[1]["clear"] == [{"kind": "document", "key": "t2/ok.pdf"}]
+
+
+HUB_KIND = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")       # what the hub takes as the kind of a failure
+
+
+@pytest.mark.parametrize("kind,key,detail,want", [
+    ("not_found", "a/b", {"n": 1, "l": ["x"]}, ("not_found", "a/b", {"n": 1, "l": ["x"]})),          # a good one is not changed
+    ("HTTP Error", "k", {}, ("http-error", "k", {})),
+    ("", "", {}, ("other", "(empty key)", {})),
+    (None, None, {}, ("none", "None", {})),
+    ("_x" * 40, "k" * 400, {}, ("x_" * 16, "k" * 300, {})),
+    ("page", "a\ud800", {"v": "\ud800"}, ("page", "a?", {"v": "?"})),
+    ("page", "k", {"at": datetime.date(2026, 12, 1), "n": 2, "f": float("nan")}, ("page", "k", {"at": "2026-12-01", "n": 2, "f": "nan"})),
+])
+def test_a_failure_is_always_one_the_hub_takes(monkeypatch, kind, key, detail, want):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c)
+    c.record("a", {})
+    c.failure(kind, key, "why \ud800" if "\ud800" in str(key) else "why", **detail)
+    c.clear_failure(kind, key)
+    c.complete(["item"])
+    (f,) = stored[0]["failures"]
+    assert (f["kind"], f["key"], f["detail"]) == want and HUB_KIND.fullmatch(f["kind"])
+    assert stored[0]["clear"] == [{"kind": want[0], "key": want[1]}]          # finds the failure it was reported as
+    json.dumps(stored[0], allow_nan=False, ensure_ascii=False).encode()
 
 
 def test_upload_link_requests_from_many_threads_go_to_the_hub_together(monkeypatch):

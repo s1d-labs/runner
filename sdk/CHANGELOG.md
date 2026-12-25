@@ -47,6 +47,22 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
+## 0.17.0 (not released)
+
+- `hub.failure()` and `hub.clear_failure()` put `kind` and `key` in a form the hub takes. Before, one refused failure (a kind with a
+  capital letter or a space, a kind over 32 characters, an empty key) made every later `flush()`, `complete()` and `close()` of the run
+  fail, and the counters and failures were lost. A kind is made lower case, other characters become `-`, and it is cut at 32
+  characters; an empty key becomes `(empty key)`. A kind and key that the hub takes are not changed. A detail that is not JSON (NaN, a
+  datetime) is sent as text.
+- `scrape-check` accepts `hub.complete(keys, "pending")` like the hub: the item goes back to the queue and the try does not count. Items
+  given back are not "left claimed". When a run gives back every item, that is a WARN if it stored records, else a FAIL.
+- Worker (`runner/worker.py`, not part of the client):
+  - A process that a finished task left behind (a browser) no longer holds the worker for hours: after 60 s it is stopped.
+  - A command that cannot start is a failed task (exit 127), and a git or setup command that takes too long is a failed one. Before,
+    each of them ended the worker.
+  - When a setup command fails after the family was fetched again, the checkout goes back and the next fetch tries again. Before, the
+    new task ran without its packages. The workers of a job do this one at a time, and all of them get the new `scrape.json`.
+
 ## 0.16.0 (not released)
 
 `scrape-check` in GitHub Actions asks the site of the tested project before it runs the task (its health check URL; 10 s to connect,
