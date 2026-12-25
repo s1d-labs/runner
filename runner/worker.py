@@ -126,10 +126,7 @@ class Ctx:
             reader.join(LEFTOVER_S)
             if reader.is_alive():                # a process it started (a browser) still runs and holds its output open
                 self.log("the task has ended but left a process behind; stopping it")
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                _signal_group(p, signal.SIGKILL)
                 reader.join(5)                   # no longer: a process in a session of its own is not stopped
         finally:
             killer.cancel()
@@ -258,6 +255,14 @@ def _report_loop(ctx, counter, label, stop):
         _report(ctx, counter, label)
 
 
+def _signal_group(p, sig):
+    """Send sig to p and to what it started (p has a session of its own). No error when they are gone."""
+    try:
+        os.killpg(p.pid, sig)
+    except OSError:
+        pass
+
+
 def _call(argv, timeout, **kw):
     """Run a git or setup command with its output captured. One that can't start or takes too long is a failed command (its returncode
     says so, its stderr why), not an exception: that would end the worker."""
@@ -266,7 +271,13 @@ def _call(argv, timeout, **kw):
             try:
                 out, err = p.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL)         # with what it started: a pip that goes on would disturb the next try
+                # with what it started: a pip that goes on would disturb the next try
+                _signal_group(p, signal.SIGTERM)         # first: git then removes its lock files; a left one blocks every later fetch
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    pass
+                _signal_group(p, signal.SIGKILL)
                 return subprocess.CompletedProcess(argv, 124, "", f"stopped after {timeout} s")
             return subprocess.CompletedProcess(argv, p.returncode, out, err)
     except OSError as e:

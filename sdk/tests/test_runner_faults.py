@@ -74,6 +74,12 @@ def test_a_slow_or_missing_setup_command_is_a_failed_one(tmp_path):
     assert worker._call(["bash", "-c", r"printf '\xff'; exit 4"], 9).returncode == 4      # output that is not UTF-8
 
 
+def test_a_git_that_is_too_slow_can_remove_its_lock_files(tmp_path):
+    """git does that on SIGTERM. A shallow.lock that stays makes every later fetch of the checkout fail."""
+    r = worker._call(["bash", "-c", "trap 'rm x.lock; exit 1' TERM; touch x.lock; sleep 20 & wait"], 1, cwd=tmp_path)
+    assert r.returncode == 124 and not (tmp_path / "x.lock").exists()
+
+
 def test_a_clone_that_takes_too_long_leaves_nothing_behind(tmp_path, monkeypatch):
     fake = tmp_path / "bin" / "git"
     fake.parent.mkdir()
