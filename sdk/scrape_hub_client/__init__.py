@@ -30,15 +30,16 @@ Helpers for task scripts (0.10.0): `stop_flag()` (an Event set on SIGINT/SIGTERM
 HubClient in a task's --local mode) and `ca_bundle()` (certifi + public intermediate certificates that some sites do not send).
 """
 import hashlib
+import http.cookiejar
 import random
 import os
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 
 import requests
 
-__version__ = "0.10.0"
+__version__ = "0.12.0"
 __all__ = ["HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
@@ -169,6 +170,14 @@ def replace_queue(project, remove, add, hub_url=None):
     return _Auth(hub_url).call("POST", f"/api/v1/projects/{project}/queue/replace", {"remove": list(remove), "add": list(add)})
 
 
+def _storage_session():
+    """The Session for uploads: apart from the one for the hub, so the hub's token never goes to storage. Threads share its open connections."""
+    s = requests.Session()
+    s.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=64))
+    s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=()))       # keep none: a cookie jar is not safe between threads
+    return s
+
+
 class HubClient(_Auth):
     def __init__(self, project, job_index=0, total_jobs=1, hub_url=None, note=""):
         super().__init__(hub_url)
@@ -178,6 +187,7 @@ class HubClient(_Auth):
         self.errors = self.blocked = 0
         self.metrics = Counter()
         self.failures, self.cleared = [], []
+        self._storage = _storage_session()
         self.run_id = self.call("POST", "/api/v1/runs", {
             "project": project, "job_index": job_index, "total_jobs": total_jobs,
             "egress_ip": self._egress_ip(), "note": note})["run_id"]
@@ -347,38 +357,126 @@ class HubClient(_Auth):
                     box["error"] = e
                     done.set()
 
+    # Uploads: the calling thread sends its own files; in a call with several files, up to UPLOAD_HELPERS more threads help. The helpers
+    # are counted per client, not per call. After a "slow down" from storage there are half as many; each 100 good uploads add one back.
+    UPLOAD_HELPERS = 3
+    UPLOAD_BIG = 8_000_000                 # a larger file goes alone, after the others of its call
+    LINK_OLD = 600                         # seconds; a link works for 900
+    _up_busy, _up_cut, _up_ok, _up_hold = 0, 0, 0, 0.0     # helpers now, helpers taken away, uploads since then, no new file before this time
+
     def upload_many(self, files, attempts=8):
         """Store files in the hub's object storage. files: [(path, bytes, content_type)]; path is relative to this project.
 
-        One call to the hub gets a one-time upload link per file; the bytes then go straight to storage (the hub never sees them).
-        Each upload is checked against the storage's checksum of what it received. Returns [{path, key, bytes, md5, sha256}].
-        Raises if a file still fails after `attempts` tries.
+        One call to the hub gets a one-time upload link per file; the bytes then go straight to storage (the hub never sees them), a few
+        files at a time and in no fixed order. Each upload is checked against the storage's checksum of what it received.
+        Returns [{path, key, bytes, md5, sha256}] in the order of `files`.
+        Raises if a file still fails after `attempts` tries; files not started by then are not sent.
         """
+        asked = time.time()
         links = self._links([{"path": p, "content_type": ct} for p, _, ct in files])
-        out = []
-        for (path, data, ctype), link in zip(files, links):
-            md5 = hashlib.md5(data).hexdigest()
-            last = None
-            for i in range(attempts):
-                try:
-                    r = requests.put(link["url"], data=data, headers=link["headers"], timeout=180)
-                    etag = r.headers.get("ETag", "").strip('"')
-                    if r.status_code in (200, 201) and (not etag or etag == md5):
-                        break
-                    last = RuntimeError(f"upload of {path}: HTTP {r.status_code}, etag {etag or '-'} vs md5 {md5}")
-                    if r.status_code in (429, 500, 503):        # storage says slow down (B2: 503 SlowDown): wait it out, never give up quickly
-                        self.metric("upload_slowdown")
-                except requests.RequestException as e:
-                    last = e
-                if i < attempts - 1:
-                    time.sleep(min(60.0, 2 ** i) * random.uniform(0.5, 1.5))     # 1, 2, 4 ... 60 s with jitter: about 3 minutes in all
-            else:
-                self.metric("upload_failed")
-                raise last
-            self.metric("uploaded_files")
-            self.metric("uploaded_bytes", len(data))
-            out.append({"path": path, "key": link["key"], "bytes": len(data), "md5": md5, "sha256": hashlib.sha256(data).hexdigest()})
+        same = {}
+        for i, (path, _, _) in enumerate(files):
+            same.setdefault(path, []).append(i)        # a path given twice stays in one thread, in order: the last one wins
+
+        def big(group):
+            return max(len(files[i][1]) for i in group) > self.UPLOAD_BIG
+        todo, out, errors, helpers = deque(sorted(same.values(), key=big)), [None] * len(files), [], []
+
+        def take(helper):
+            with self.lock:
+                if errors or not todo or (helper and (big(todo[0]) or self._up_busy > self.UPLOAD_HELPERS - self._up_cut)):
+                    return None
+                return todo.popleft()
+
+        def send(group):
+            if len(same) > 1:
+                time.sleep(max(0.0, self._up_hold - time.time()))
+            if errors:                                 # another file failed during the wait
+                return
+            for i in group:
+                out[i] = self._put(*files[i], links[i], asked, attempts)
+
+        def help_out():
+            try:
+                while group := take(helper=True):
+                    send(group)
+            except Exception as e:
+                errors.append(e)
+            finally:
+                with self.lock:
+                    self._up_busy -= 1
+
+        try:
+            while group := take(helper=False):
+                if big(group):
+                    for t in helpers:
+                        t.join()
+                else:
+                    with self.lock:
+                        more = max(0, min(len(todo), self.UPLOAD_HELPERS - self._up_cut - self._up_busy))
+                        self._up_busy += more
+                    for _ in range(more):
+                        t = threading.Thread(target=help_out, daemon=True)
+                        try:
+                            t.start()
+                            helpers.append(t)
+                        except RuntimeError:           # the system gives no more threads: go on with those we have
+                            with self.lock:
+                                self._up_busy -= 1
+                send(group)
+        except BaseException as e:
+            errors.append(e)                           # the helpers start no new file
+            if not isinstance(e, Exception):
+                raise                                  # Ctrl-C or exit: do not wait for them
+        for t in helpers:
+            t.join()
+        if errors:
+            raise errors[0]
         return out
+
+    def _put(self, path, data, ctype, link, asked, attempts):
+        """Upload one file, with retries. `asked`: when its link was requested."""
+        md5 = hashlib.md5(data).hexdigest()
+        last = None
+        for i in range(attempts):
+            wait = min(60.0, 2 ** i) * random.uniform(0.5, 1.5)              # 1, 2, 4 ... 60 s with jitter: about 3 minutes in all
+            try:
+                r = self._storage.put(link["url"], data=data, headers=link["headers"], timeout=180)
+                etag = r.headers.get("ETag", "").strip('"')
+                if r.status_code in (200, 201) and (not etag or etag == md5):
+                    break
+                last = RuntimeError(f"upload of {path}: HTTP {r.status_code}, etag {etag or '-'} vs md5 {md5}")
+                if r.status_code in (429, 500, 503):        # storage says slow down (B2: 503 SlowDown): wait it out, never give up quickly
+                    self._slow_down(wait)
+                elif r.status_code == 403 and time.time() - asked > self.LINK_OLD:      # the link ran out while the file waited
+                    now = time.time()
+                    link = self._links([{"path": path, "content_type": ctype}])[0]
+                    asked, wait = now, 0
+            except requests.RequestException as e:
+                last = e
+                if i == 0 and isinstance(e, requests.ConnectionError):
+                    wait = 0                                # storage had closed the kept connection: open a new one at once
+            if i < attempts - 1:
+                time.sleep(wait)
+        else:
+            self.metric("upload_failed")
+            raise last
+        with self.lock:
+            self.metrics["uploaded_files"] += 1
+            self.metrics["uploaded_bytes"] += len(data)
+            self._up_ok += 1
+            if self._up_ok >= 100:
+                self._up_cut, self._up_ok = max(0, self._up_cut - 1), 0
+        return {"path": path, "key": link["key"], "bytes": len(data), "md5": md5, "sha256": hashlib.sha256(data).hexdigest()}
+
+    def _slow_down(self, wait):
+        """Storage is busy: calls with several files start no new file for `wait` seconds, then go on with half the helpers."""
+        self.metric("upload_slowdown")
+        with self.lock:
+            now = time.time()
+            if now >= self._up_hold:                        # answers that come during the wait are the same slowdown
+                self._up_cut = self.UPLOAD_HELPERS - (self.UPLOAD_HELPERS - self._up_cut) // 2
+            self._up_ok, self._up_hold = 0, max(self._up_hold, now + wait)
 
     def note(self, text):
         self.call("POST", f"/api/v1/runs/{self.run_id}/heartbeat", {"note": text[:200]})
