@@ -58,6 +58,7 @@ except ImportError:  # running from a checkout without `pip install ./sdk`
 
 MIN_LEFT_MINUTES = 10        # do not take new work with less time than this before the deadline
 GRACE_MINUTES = 10           # a child that overruns its own --max-hours by this much is stopped
+LEFTOVER_S = 60              # a process that a finished task left behind can still write this long
 GIT_TIMEOUT_S, SETUP_TIMEOUT_S = 600, 1800
 WAIT_MIN, WAIT_MAX = 30, 120  # back-off when the hub says "wait"
 
@@ -114,10 +115,22 @@ class Ctx:
         killer = threading.Timer((minutes + GRACE_MINUTES) * 60, lambda: self._stop_child(p, "ran past its time limit"))
         killer.daemon = True
         killer.start()
-        try:
+
+        def show():
             for line in p.stdout:
                 print(f"{self.prefix()}  | {line.rstrip()}", flush=True)
+        reader = threading.Thread(target=show, daemon=True)
+        reader.start()
+        try:
             rc = p.wait()
+            reader.join(LEFTOVER_S)
+            if reader.is_alive():                # a process it started (a browser) still runs and holds its output open
+                self.log("the task has ended but left a process behind; stopping it")
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                reader.join(5)                   # no longer: a process in a session of its own is not stopped
         finally:
             killer.cancel()
             self.child = None

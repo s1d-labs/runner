@@ -33,6 +33,25 @@ def ends(pid):
     return False
 
 
+@pytest.mark.parametrize("session", ["", "setsid "], ids=["same group", "own session"])
+def test_a_process_the_task_left_behind_does_not_hold_the_worker(tmp_path, monkeypatch, capfd, ctx, session):
+    monkeypatch.setattr(worker, "LEFTOVER_S", 0.5)
+    t = time.monotonic()
+    assert ctx.run(["bash", "-c", f"{session}sleep 20 & echo $! > pid; echo last line; exit 3"], tmp_path, {}, 1) == 3
+    assert time.monotonic() - t < 15 and "  | last line" in capfd.readouterr().out
+    assert any("left a process behind" in x for x in ctx.logs)
+    pid = (tmp_path / "pid").read_text().strip()
+    if session:
+        subprocess.run(["kill", pid], capture_output=True)           # out of the worker's reach: only not waited for
+    else:
+        assert ends(pid)
+
+
+def test_output_that_comes_soon_after_the_task_ended_is_kept(tmp_path, capfd, ctx):
+    assert ctx.run(["bash", "-c", "(sleep 1; echo late) & exit 0"], tmp_path, {}, 1) == 0
+    assert "  | late" in capfd.readouterr().out and not any("left a process" in x for x in ctx.logs)
+
+
 def test_the_time_limit_still_stops_a_task(tmp_path, monkeypatch, ctx):
     monkeypatch.setattr(worker, "GRACE_MINUTES", 0)
     t = time.monotonic()
