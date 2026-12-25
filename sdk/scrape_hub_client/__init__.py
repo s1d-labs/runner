@@ -47,11 +47,12 @@ AUDIENCE = os.environ.get("SCRAPE_HUB_AUDIENCE", HUB_URL)
 
 
 class HubError(RuntimeError):
-    """The hub answered with an error. `status` is the HTTP code, for example 507 when the project's bucket is full."""
+    """The hub answered with an error. `status` is the HTTP code, for example 507 when the project's bucket is full; `reason` is the start
+    of the hub's answer. The reason is not in the text of a HubError: job logs can be public, and a proxy's 502 page is only noise there."""
 
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, reason=""):
         super().__init__(message)
-        self.status = status
+        self.status, self.reason = status, reason
 
 
 class HubRejected(HubError):
@@ -106,8 +107,8 @@ class _Auth:
                         self.settings = out["settings"]   # speed knobs set on the dashboard; read via hub.settings
                     return out
                 if r.status_code in (401, 403, 404, 422):
-                    raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code)
-                last = HubError(f"hub {path}: {r.status_code} {r.text[:200]}", r.status_code)
+                    raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code, r.text[:200])
+                last = HubError(f"hub {path}: {r.status_code}", r.status_code, r.text[:200])
                 if r.status_code in (400, 409, 413, 507):   # as final as the four above, but not a HubRejected: a full bucket (507)
                     raise last                              # must not look like one bad item to callers that catch HubRejected
             except requests.RequestException as e:
@@ -416,7 +417,8 @@ class PoolClient(_Auth):
     def assign(self, family, job_index=0, total_jobs=1, worker="", retries=4):
         """The next assignment as a dict ({"family", "project", "task", "target", "env", "args", "max_minutes"}), or None when the
         hub has nothing for this worker; then `self.reason` is the hub's reason ("wait" = ask again later, "done" = stop).
-        Raises HubRejected when the hub refuses this caller, or the last error after `retries` failed attempts."""
+        Raises HubRejected when the hub refuses this caller, else the last error: after `retries` failed
+        attempts, or at once when it is final (400, 409, 413, 507)."""
         out = self.call("POST", "/api/v1/pool/assign", {"family": family, "job_index": int(job_index),
                                                         "total_jobs": int(total_jobs), "worker": str(worker)[:200]}, retries=retries)
         self.last = out if isinstance(out, dict) else {}

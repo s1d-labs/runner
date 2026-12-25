@@ -130,8 +130,9 @@ def hub(monkeypatch):
 def test_a_final_refusal_is_not_retried_and_has_a_status(hub, status):
     c, answers, sleeps = hub
     answers.append((status, b'{"detail":"bucket x is full"}'))
-    with pytest.raises(RuntimeError, match=f"^hub /api/x: {status} .*bucket x is full") as e:
+    with pytest.raises(RuntimeError, match=f"^hub /api/x: {status}$") as e:
         c.call("POST", "/api/x", {})
+    assert e.value.reason == '{"detail":"bucket x is full"}'                # for the caller, not in the text: job logs can be public
     assert type(e.value) is shc.HubError and e.value.status == status       # not HubRejected: families fail one item on that and go on
     assert len(c.seen) == 1 and sleeps == []
 
@@ -141,7 +142,7 @@ def test_a_rejected_call_is_still_a_hubrejected(hub):
     answers.append((422, b"bad id"))
     with pytest.raises(shc.HubRejected, match="^hub rejected /api/x: 422 bad id") as e:
         c.call("POST", "/api/x", {})
-    assert isinstance(e.value, shc.HubError) and e.value.status == 422 and len(c.seen) == 1 and sleeps == []
+    assert isinstance(e.value, shc.HubError) and e.value.status == 422 and e.value.reason == "bad id" and len(c.seen) == 1 and sleeps == []
 
 
 @pytest.mark.parametrize("answer, error, status", [((429, b"slow down"), shc.HubError, 429), ((503, b"busy"), shc.HubError, 503),
