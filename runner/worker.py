@@ -58,6 +58,7 @@ except ImportError:  # running from a checkout without `pip install ./sdk`
 
 MIN_LEFT_MINUTES = 10        # do not take new work with less time than this before the deadline
 GRACE_MINUTES = 10           # a child that overruns its own --max-hours by this much is stopped
+GIT_TIMEOUT_S, SETUP_TIMEOUT_S = 600, 1800
 WAIT_MIN, WAIT_MAX = 30, 120  # back-off when the hub says "wait"
 
 STOP = threading.Event()
@@ -103,8 +104,12 @@ class Ctx:
         env.update(env_extra)
         env["PYTHONUNBUFFERED"] = "1"
         t0 = time.time()
-        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             bufsize=1, errors="replace", start_new_session=True)
+        try:
+            p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 bufsize=1, errors="replace", start_new_session=True)
+        except (OSError, ValueError) as e:       # no such command, a NUL in the env: this task fails, the worker goes on
+            self.log(f"could not start {cmd[0]!r}: {type(e).__name__}: {e}")
+            return 127
         self.child = p
         killer = threading.Timer((minutes + GRACE_MINUTES) * 60, lambda: self._stop_child(p, "ran past its time limit"))
         killer.daemon = True
@@ -240,6 +245,21 @@ def _report_loop(ctx, counter, label, stop):
         _report(ctx, counter, label)
 
 
+def _call(argv, timeout, **kw):
+    """Run a git or setup command with its output captured. One that can't start or takes too long is a failed command (its returncode
+    says so, its stderr why), not an exception: that would end the worker."""
+    try:
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True, **kw) as p:
+            try:
+                out, err = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)         # with what it started: a pip that goes on would disturb the next try
+                return subprocess.CompletedProcess(argv, 124, "", f"stopped after {timeout} s")
+            return subprocess.CompletedProcess(argv, p.returncode, out, err)
+    except OSError as e:
+        return subprocess.CompletedProcess(argv, 127, "", f"{type(e).__name__}: {e}")
+
+
 REFETCH_EVERY_S = 300         # runner mode: at most one fetch of the family per this many seconds for a task scrape.json lacks
 _last_refetch = [0.0]
 
@@ -276,7 +296,7 @@ def refetch_family(ctx, manifest, task, log):
     env.pop("SCRAPE_HUB_TOKEN", None)                # setup commands never need the hub
     for cmd in m.get("setup") or []:
         if isinstance(cmd, str):
-            r = subprocess.run(["bash", "-c", cmd], cwd=src, env=env, capture_output=True, text=True, timeout=1800)
+            r = _call(["bash", "-c", cmd], SETUP_TIMEOUT_S, cwd=src, env=env)
             if r.returncode:
                 log(f"setup step failed after the fetch ({cmd[:120]}): {(r.stderr or r.stdout).strip()[-300:]}")
     return m
@@ -288,7 +308,7 @@ FAMILY_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 
 
 def _git(args, cwd=None):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=600)
+    return _call(["git", *args], GIT_TIMEOUT_S, cwd=cwd)
 
 
 def ensure_family(family, families_dir, log):
@@ -307,6 +327,7 @@ def ensure_family(family, families_dir, log):
             r = _git(["clone", "--depth", "1", f"{os.environ.get('SCRAPE_FAMILY_GIT', 'https://github.com/' + ORG)}/{family}", str(src)])
             if r.returncode:
                 log(f"could not clone {ORG}/{family}: {r.stderr.strip()[-300:]}")
+                shutil.rmtree(src, ignore_errors=True)        # git removes it itself, unless it was stopped
                 return None
             stamp.write_text(str(time.time()))
         elif time.time() - float(stamp.read_text() or 0 if stamp.exists() else 0) > FETCH_EVERY_S:
@@ -358,7 +379,7 @@ def _setup(src, venv, manifest, log, family):
             steps.append(["bash", "-c", cmd.replace(" --with-deps", "")])
     try:
         for argv in steps:
-            r = subprocess.run(argv, cwd=src, env=env, capture_output=True, text=True, timeout=1800)
+            r = _call(argv, SETUP_TIMEOUT_S, cwd=src, env=env)
             if r.returncode:
                 log(f"setup of {family} failed at {shlex.join(argv)[:200]}: {(r.stderr or r.stdout).strip()[-400:]}")
                 return False
