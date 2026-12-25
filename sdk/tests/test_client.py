@@ -109,7 +109,7 @@ def some(n, size=1):
 
 
 def test_many_files_use_a_few_kept_connections_and_never_carry_the_hub_token(monkeypatch):
-    conns, auth, second = set(), [], shc.threading.Event()
+    conns, auth, cookies, second = set(), [], [], shc.threading.Event()
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -118,10 +118,12 @@ def test_many_files_use_a_few_kept_connections_and_never_carry_the_hub_token(mon
             data = self.rfile.read(int(self.headers["Content-Length"]))
             conns.add(self.client_address)
             auth.append(self.headers.get("Authorization"))
+            cookies.append(self.headers.get("Cookie"))
             second.wait(10) if self.path == "/f0" else second.set()          # the first file ends after the second: only in parallel
             self.send_response(200)
             self.send_header("ETag", hashlib.md5(data).hexdigest())
             self.send_header("Content-Length", "0")
+            self.send_header("Set-Cookie", "a=b; Path=/")
             self.end_headers()
 
         def log_message(self, *a):
@@ -142,7 +144,7 @@ def test_many_files_use_a_few_kept_connections_and_never_carry_the_hub_token(mon
     finally:
         srv.shutdown()
         srv.server_close()
-    assert len(conns) == before and auth == [None] * 43 and c.metrics["uploaded_files"] == 43
+    assert len(conns) == before and auth == cookies == [None] * 43 and c.metrics["uploaded_files"] == 43
 
 
 def test_one_bad_file_stops_the_rest_and_raises(monkeypatch):
@@ -225,3 +227,27 @@ def test_an_old_link_is_replaced_and_a_dropped_connection_is_retried_at_once(mon
     monkeypatch.setattr(c, "LINK_OLD", -1)
     c.upload_many(some(1))
     assert seen == ["link1", "link1", "link2"] and not any(waits)
+
+
+def test_a_big_file_is_not_sent_after_another_file_failed(monkeypatch):
+    sent = []
+
+    def put(name, data):
+        sent.append(name)
+        shc.threading.Event().wait(0.1 if name == "f1" else 0)              # f1 goes to a helper and fails while the caller waits for it
+        return 403 if name == "f1" else 200
+    c = pool_client(monkeypatch, put)
+    c.UPLOAD_BIG = 10
+    with pytest.raises(RuntimeError, match="upload of f1"):
+        c.upload_many(some(2) + [("big", b"x" * 11, "a/b")])
+    assert "big" not in sent
+
+
+def test_uploads_go_on_when_the_system_gives_no_more_threads(monkeypatch):
+    c = pool_client(monkeypatch, lambda name, data: 200)
+    c._links([])                                                             # the thread that asks for links runs already
+
+    def start(self):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(shc.threading.Thread, "start", start)
+    assert len(c.upload_many(some(5))) == 5 and c._up_busy == 0

@@ -30,6 +30,7 @@ Helpers for task scripts (0.10.0): `stop_flag()` (an Event set on SIGINT/SIGTERM
 HubClient in a task's --local mode) and `ca_bundle()` (certifi + public intermediate certificates that some sites do not send).
 """
 import hashlib
+import http.cookiejar
 import random
 import os
 import threading
@@ -173,6 +174,7 @@ def _storage_session():
     """The Session for uploads: apart from the one for the hub, so the hub's token never goes to storage. Threads share its open connections."""
     s = requests.Session()
     s.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=64))
+    s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=()))       # keep none: a cookie jar is not safe between threads
     return s
 
 
@@ -389,6 +391,8 @@ class HubClient(_Auth):
         def send(group):
             if len(same) > 1:
                 time.sleep(max(0.0, self._up_hold - time.time()))
+            if errors:                                 # another file failed during the wait
+                return
             for i in group:
                 out[i] = self._put(*files[i], links[i], asked, attempts)
 
@@ -412,8 +416,13 @@ class HubClient(_Auth):
                         more = max(0, min(len(todo), self.UPLOAD_HELPERS - self._up_cut - self._up_busy))
                         self._up_busy += more
                     for _ in range(more):
-                        helpers.append(threading.Thread(target=help_out, daemon=True))
-                        helpers[-1].start()
+                        t = threading.Thread(target=help_out, daemon=True)
+                        try:
+                            t.start()
+                            helpers.append(t)
+                        except RuntimeError:           # the system gives no more threads: go on with those we have
+                            with self.lock:
+                                self._up_busy -= 1
                 send(group)
         except BaseException as e:
             errors.append(e)                           # the helpers start no new file
@@ -440,8 +449,9 @@ class HubClient(_Auth):
                 if r.status_code in (429, 500, 503):        # storage says slow down (B2: 503 SlowDown): wait it out, never give up quickly
                     self._slow_down(wait)
                 elif r.status_code == 403 and time.time() - asked > self.LINK_OLD:      # the link ran out while the file waited
-                    asked = time.time()
-                    link, wait = self._links([{"path": path, "content_type": ctype}])[0], 0
+                    now = time.time()
+                    link = self._links([{"path": path, "content_type": ctype}])[0]
+                    asked, wait = now, 0
             except requests.RequestException as e:
                 last = e
                 if i == 0 and isinstance(e, requests.ConnectionError):

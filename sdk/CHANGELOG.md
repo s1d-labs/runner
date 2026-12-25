@@ -50,7 +50,7 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 ## 0.12.0 (not released)
 
 `upload_many()` keeps its connections to storage open and sends the files of one call in parallel. Same arguments, same results in the
-same order. (0.11.0 is the number of two other open changes.)
+same order.
 
 - Before, every file opened a new TLS connection. Now all threads of a client share the open ones, also between calls.
 - In a call with several files, up to 3 helper threads (`HubClient.UPLOAD_HELPERS`, counted per client) work next to the calling thread.
