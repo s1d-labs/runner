@@ -39,20 +39,25 @@ from collections import Counter, deque
 
 import requests
 
-__version__ = "0.12.0"
-__all__ = ["HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
+__version__ = "0.13.0"
+__all__ = ["HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
 HUB_URL = os.environ.get("SCRAPE_HUB_URL", "https://scrape.s1d.me").rstrip("/")
 AUDIENCE = os.environ.get("SCRAPE_HUB_AUDIENCE", HUB_URL)
 
 
-class HubRejected(RuntimeError):
-    """The hub refused the call (401, 403, 404 or 422): retrying will not help. `status` is the HTTP code."""
+class HubError(RuntimeError):
+    """The hub answered with an error. `status` is the HTTP code, for example 507 when the project's bucket is full; `reason` is the start
+    of the hub's answer. The reason is not in the text of a HubError: job logs can be public, and a proxy's 502 page is only noise there."""
 
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, reason=""):
         super().__init__(message)
-        self.status = status
+        self.status, self.reason = status, reason
+
+
+class HubRejected(HubError):
+    """The hub refused the call (401, 403, 404 or 422): retrying will not help."""
 
 
 DEFAULT_SETTINGS = {"threads": 4, "delay_ms": 0, "paused": False, "auto_backoff": True, "throttled": False, "reason": ""}
@@ -103,11 +108,16 @@ class _Auth:
                         self.settings = out["settings"]   # speed knobs set on the dashboard; read via hub.settings
                     return out
                 if r.status_code in (401, 403, 404, 422):
-                    raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code)
-                last = RuntimeError(f"hub {path}: {r.status_code}")
+                    raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code, r.text[:200])
+                last = HubError(f"hub {path}: {r.status_code}", r.status_code, r.text[:200])
+                if r.status_code in (400, 409, 413, 507):   # as final as the four above, but not a HubRejected: a full bucket (507)
+                    raise last                              # must not look like one bad item to callers that catch HubRejected
             except requests.RequestException as e:
+                if isinstance(e, requests.exceptions.InvalidJSONError) and not isinstance(e, requests.exceptions.JSONDecodeError):
+                    raise                                   # our body can't be encoded (NaN); a garbled answer is still retried
                 last = e
-            time.sleep(2 ** i)
+            if i < retries - 1:
+                time.sleep(2 ** i)
         raise last
 
 
@@ -518,7 +528,8 @@ class PoolClient(_Auth):
     def assign(self, family, job_index=0, total_jobs=1, worker="", retries=4):
         """The next assignment as a dict ({"family", "project", "task", "target", "env", "args", "max_minutes"}), or None when the
         hub has nothing for this worker; then `self.reason` is the hub's reason ("wait" = ask again later, "done" = stop).
-        Raises HubRejected when the hub refuses this caller, or the last error after `retries` failed attempts."""
+        Raises HubRejected when the hub refuses this caller, else the last error: after `retries` failed
+        attempts, or at once when it is final (400, 409, 413, 507)."""
         out = self.call("POST", "/api/v1/pool/assign", {"family": family, "job_index": int(job_index),
                                                         "total_jobs": int(total_jobs), "worker": str(worker)[:200]}, retries=retries)
         self.last = out if isinstance(out, dict) else {}

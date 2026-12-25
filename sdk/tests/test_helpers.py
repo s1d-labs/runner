@@ -25,8 +25,8 @@ from test_check import family, site  # noqa: E402,F401  (fixture)
 
 
 def test_version_and_exports():
-    assert shc.__version__ == "0.12.0"
-    for name in ("HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool",
+    assert shc.__version__ == "0.13.0"
+    for name in ("HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool",
                  "set_probes", "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"):
         assert name in shc.__all__ and hasattr(shc, name), name
 

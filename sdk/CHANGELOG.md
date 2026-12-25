@@ -47,6 +47,17 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
+## 0.13.0 (not released)
+
+- A call that the hub answers with 400, 409, 413 or 507 (bucket full) raises at once. Before, it was sent 4 times and raised after 15 s.
+- A body that cannot be encoded (NaN) raises `requests.exceptions.InvalidJSONError` at once, not after 15 s.
+- 429, other 5xx and network errors are still tried 4 times with waits of 1, 2 and 4 s. The wait of 8 s after the last try is gone.
+- New `HubError`, a `RuntimeError` with `.status` (the HTTP code) and `.reason` (the start of the hub's answer). The text is
+  `hub <path>: <code>` as before. `HubRejected` (401, 403, 404, 422) is a subclass of it. A 507 is a `HubError`, not a `HubRejected`.
+- Test `getattr(e, "status", None)`, not the text and not `type(e) is RuntimeError`: that check no longer matches.
+- A scraper that catches the 507 of `upload_many()` and goes on to the next page no longer waits 15 s each time. It must stop itself, or
+  it fails its items, and asks the site for pages that cannot be stored, faster than before.
+
 ## 0.12.0 (not released)
 
 `upload_many()` keeps its connections to storage open and sends the files of one call in parallel. Same arguments, same results in the
