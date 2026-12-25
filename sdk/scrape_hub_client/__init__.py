@@ -208,7 +208,8 @@ def _failure_id(kind, key):
 
 
 def _text(x):
-    return str(x).encode("utf-8", "replace").decode()          # half of a surrogate pair cannot be sent
+    """x as text the hub can store: half of a surrogate pair cannot be sent, and a NUL cannot be in the database."""
+    return str(x).encode("utf-8", "replace").decode().replace("\0", "")
 
 
 def _storage_session():

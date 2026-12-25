@@ -52,8 +52,8 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 - `hub.failure()` and `hub.clear_failure()` put `kind` and `key` in a form the hub takes. Before, one refused failure (a kind with a
   capital letter or a space, a kind over 32 characters, an empty key) made every later `flush()`, `complete()` and `close()` of the run
   fail, and the counters and failures were lost. A kind is made lower case, other characters become `-`, and it is cut at 32
-  characters; an empty key becomes `(empty key)`. A kind and key that the hub takes are not changed. A detail that is not JSON (NaN, a
-  datetime) is sent as text.
+  characters; an empty key becomes `(empty key)`; a NUL character is left out. A kind and key that the hub takes are not changed. A
+  detail that is not JSON (NaN, a datetime) is sent as text.
 - `scrape-check` accepts `hub.complete(keys, "pending")` like the hub: the item goes back to the queue and the try does not count. Items
   given back are not "left claimed". When a run gives back every item, that is a WARN if it stored records, else a FAIL.
 - Worker (`runner/worker.py`, not part of the client):

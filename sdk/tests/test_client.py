@@ -85,6 +85,7 @@ HUB_KIND = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")       # what the hub takes as
     (None, None, {}, ("none", "None", {})),
     ("_x" * 40, "k" * 400, {}, ("x_" * 16, "k" * 300, {})),
     ("page", "a\ud800", {"v": "\ud800"}, ("page", "a?", {"v": "?"})),
+    ("page", "a\0b", {}, ("page", "ab", {})),
     ("page", "k", {"at": datetime.date(2026, 12, 1), "n": 2, "f": float("nan")}, ("page", "k", {"at": "2026-12-01", "n": 2, "f": "nan"})),
 ])
 def test_a_failure_is_always_one_the_hub_takes(monkeypatch, kind, key, detail, want):
