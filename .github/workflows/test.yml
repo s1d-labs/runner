@@ -2,7 +2,7 @@ name: test
 
 on:
   push:
-    paths: ["sdk/**", "runner/**", ".github/workflows/test.yml"]
+    paths: ["sdk/**", "runner/**", ".github/workflows/runner.yml", ".github/workflows/test.yml"]
   pull_request:
   workflow_dispatch:
 
