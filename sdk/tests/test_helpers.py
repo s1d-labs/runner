@@ -25,7 +25,8 @@ from test_check import family, site  # noqa: E402,F401  (fixture)
 
 
 def test_version_and_exports():
-    assert shc.__version__ == "0.10.0"
+    text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+    assert shc.__version__ == re.search(r'^version = "(.+)"$', text, re.M).group(1)
     for name in ("HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool",
                  "set_probes", "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"):
         assert name in shc.__all__ and hasattr(shc, name), name
@@ -186,6 +187,7 @@ def test_local_hub_matches_the_family_copies(tmp_path, capsys):
     assert hub.done == ["a"] and hub.failed == ["b"]
     assert [i["key"] for i in hub.claim(5)] == ["b"] and hub.claim(1) == []
     hub.failure("page", "k", "gone", url="u"); hub.clear_failure("page", "k"); hub.flush(); hub.note("n"); hub.close()
+    assert hub.wait_while_paused() is True
     err = capsys.readouterr().err
     assert "failure page k: gone" in err and "finished" in err
 

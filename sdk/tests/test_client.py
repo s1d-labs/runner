@@ -91,3 +91,79 @@ def test_upload_link_requests_from_many_threads_go_to_the_hub_together(monkeypat
     assert sum(calls) == 24 and len(calls) <= 3                         # 12 records' links in a handful of hub calls, not 12
     for i in range(12):                                                  # and each thread got exactly its own links back
         assert [u["key"] for u in out[i]] == [f"proj/pages/t{i}.json.gz", f"proj/docs/t{i}/01_a.pdf"]
+
+
+# -- heartbeat, pause, close ----------------------------------------------------------------------------------------------------------
+class Beats:
+    """Stands in for client._stop: lets the heartbeat loop run n times without waiting."""
+    def __init__(self, n):
+        self.n, self.waits = n, []
+
+    def wait(self, s):
+        self.waits.append(s)
+        return len(self.waits) > self.n
+
+    def is_set(self):
+        return False
+
+
+def test_a_batch_replaces_the_heartbeat_and_a_failed_batch_does_not(monkeypatch):
+    c, sent, before = make_client(monkeypatch, []), [], {1: "ok", 2: "fail", 10: "ok"}
+    c._egress_ip = lambda: "192.0.2.1"
+    c._stop = Beats(11)
+
+    def flush():
+        what = before.get(len(c._stop.waits))
+        if what == "fail":
+            raise RuntimeError("hub down")
+        return what == "ok"
+    c.flush = flush
+    c.call = lambda method, path, body=None, retries=4: sent.append((len(c._stop.waits), path.rsplit("/", 1)[1], body))
+    c._heartbeat_loop()
+    assert set(c._stop.waits) == {30}
+    assert [n for n, _, _ in sent] == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]            # not 1; 2 although its batch failed
+    assert [n for n, _, body in sent if body == {"egress_ip": "192.0.2.1"}] == [10]   # with the address, batch or not
+
+
+@pytest.mark.parametrize("value,seconds", [(None, 30), ("", 30), ("1", 1), ("0", 1), ("-5", 1), ("3600", 60), ("soon", 30)])
+def test_heartbeat_interval_from_the_environment_is_kept_in_bounds(monkeypatch, value, seconds):
+    monkeypatch.delenv("SCRAPE_HEARTBEAT_S", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SCRAPE_HEARTBEAT_S", value)
+    assert shc._heartbeat_s() == seconds
+
+
+def test_close_waits_for_a_batch_the_heartbeat_is_still_sending(monkeypatch):
+    c, landed, sending = make_client(monkeypatch, []), [], shc.threading.Event()
+    monkeypatch.setattr(shc, "_heartbeat_s", lambda: 0.01)
+
+    def call(method, path, body=None, retries=4):
+        if path.endswith("/batches"):
+            sending.set()
+            shc.threading.Event().wait(0.3)                      # a slow hub
+        landed.append(path.rsplit("/", 1)[1])
+        return {}
+    c.call, c._stop = call, shc.threading.Event()
+    c.record("r1", {})
+    c._beat = shc.threading.Thread(target=c._heartbeat_loop, daemon=True)
+    c._beat.start()
+    assert sending.wait(5)
+    c.close()
+    assert landed == ["batches", "finish"]
+
+
+def test_wait_while_paused(monkeypatch):
+    c = make_client(monkeypatch, [])
+    c._stop = shc.threading.Event()
+    c.call = lambda *a, **k: pytest.fail("it must not call the hub")
+    assert c.wait_while_paused() is True                        # not paused: returns at once
+    c.settings = {"paused": True}
+    assert c.wait_while_paused(timeout=0.05, poll=0.01) is False
+    stop = shc.threading.Event()
+    shc.threading.Timer(0.05, stop.set).start()
+    assert c.wait_while_paused(stop) is False
+    shc.threading.Timer(0.05, lambda: setattr(c, "settings", {"paused": False})).start()
+    assert c.wait_while_paused(poll=0.01) is True
+    c.settings = {"paused": True}
+    c._stop.set()                                               # closed: settings are no longer refreshed
+    assert c.wait_while_paused(shc.threading.Event()) is False

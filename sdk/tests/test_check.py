@@ -4,6 +4,7 @@ import json
 import sys
 import textwrap
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -102,7 +103,9 @@ def test_testhub_speaks_the_client_api(tmp_path, monkeypatch):
 
 def test_a_good_family_passes(tmp_path, site):
     d = family(tmp_path, site)
+    t = time.monotonic()
     assert check.main(["--dir", str(d), "--items", "3", "--pause", "2", "--timeout", "120"]) == 0
+    assert time.monotonic() - t < 25            # the task sees the end of the 2 s pause at once, not at a 30 s heartbeat
     rows = json.loads((d / ".scrape-check/report.json").read_text())
     assert not [r for r in rows if r["level"] in ("FAIL", "WARN")], rows
     assert (d / ".scrape-check/records.jsonl").read_text().count("\n") == 6
