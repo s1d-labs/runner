@@ -58,8 +58,8 @@ DEFAULT_SETTINGS = {"threads": 4, "delay_ms": 0, "paused": False, "auto_backoff"
 
 
 def _heartbeat_s():
-    """Seconds between heartbeats: 30, or SCRAPE_HEARTBEAT_S (1-60; scrape-check sets it). The hub never passes on a SCRAPE_* name, so a
-    project's env can't change it. The hub hands a run's claimed items to others after 5 minutes without a call, hence the upper limit."""
+    """Seconds between heartbeats: 30, or SCRAPE_HEARTBEAT_S (1-60; scrape-check sets it). In a pool job the runner drops SCRAPE_* names
+    from a project's env, so that env can't change it. The hub hands a run's claimed items to others after 5 minutes without a call, hence the upper limit."""
     try:
         return min(60.0, max(1.0, float(os.environ.get("SCRAPE_HEARTBEAT_S") or 30)))
     except ValueError:
@@ -191,8 +191,8 @@ class HubClient(_Auth):
             "project": project, "job_index": job_index, "total_jobs": total_jobs,
             "egress_ip": self._egress_ip(), "note": note})["run_id"]
         self._stop = threading.Event()
-        self._beat = threading.Thread(target=self._heartbeat_loop, daemon=True)
-        self._beat.start()
+        self._beat_sending = threading.Lock()     # held while the heartbeat thread sends a batch; close() waits for it
+        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
 
     @staticmethod
     def _egress_ip():
@@ -264,17 +264,22 @@ class HubClient(_Auth):
         ip_beats = round(300 / every)
         while not self._stop.wait(every):
             beats += 1
-            sent = False
-            try:
-                sent = self.flush()
-            except Exception as e:
-                print(f"[hub] sending a batch failed, will retry: {e}", flush=True)
+            sent, retries = False, 4
+            with self._beat_sending:
+                if self._stop.is_set():      # closed meanwhile: close() sends what is left
+                    return
+                try:
+                    sent = self.flush()
+                except Exception as e:
+                    print(f"[hub] sending a batch failed, will retry: {e}", flush=True)
+                    retries = 1              # the batch was tried 4 times: when the hub is down, don't do that twice per beat
             # Re-check our own address every ~5 minutes so the hub notices if it changes mid-run.
             check_ip = beats % ip_beats == 0
             if self._stop.is_set() or (sent and not check_ip):      # to the hub, the batch just sent was also a heartbeat
                 continue
             try:
-                self.call("POST", f"/api/v1/runs/{self.run_id}/heartbeat", {"egress_ip": self._egress_ip()} if check_ip else {})
+                self.call("POST", f"/api/v1/runs/{self.run_id}/heartbeat", {"egress_ip": self._egress_ip()} if check_ip else {},
+                          retries=retries)
             except Exception as e:
                 print(f"[hub] heartbeat failed: {e}", flush=True)
 
@@ -422,9 +427,9 @@ class HubClient(_Auth):
 
     def close(self, state="finished", note=""):
         self._stop.set()
-        beat = getattr(self, "_beat", None)
-        if beat:
-            beat.join(self.CLOSE_WAIT)       # it may be in the middle of sending a batch: that has to land before "finish"
+        sending = getattr(self, "_beat_sending", None)
+        if sending and sending.acquire(timeout=self.CLOSE_WAIT):    # a batch the heartbeat thread is sending has to land before "finish"
+            sending.release()
         try:
             self.flush()
         finally:

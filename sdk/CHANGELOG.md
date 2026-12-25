@@ -56,10 +56,10 @@ faster when the script uses `hub.wait_while_paused()`.
   `hub.settings` says otherwise. It makes no calls to the hub. `stop` is an Event such as `stop_flag()`. True when work may go on,
   False when it ended early (stop, timeout, client closed). `LocalHub` has it too.
 - `scrape-check` runs the task with a heartbeat of 1 s (`SCRAPE_HEARTBEAT_S`, 1 to 60), so the task sees the end of the test pause at
-  once. Real runs keep the heartbeat of 30 s: the hub and the runner do not pass `SCRAPE_*` names from a project's env.
+  once. Real runs keep the heartbeat of 30 s: the runner drops `SCRAPE_*` names from a project's env.
 - `hub.close()` waits (at most 35 s) for a batch that the heartbeat thread is still sending. Before, the run could finish and the
   process exit before that batch arrived, and its records were lost.
-- When sending a batch fails, the heartbeat is still sent. When the heartbeat thread has just sent a batch, it leaves out the
+- When sending a batch fails, the heartbeat is still sent (one try). When the heartbeat thread has just sent a batch, it leaves out the
   heartbeat call, because the hub treats a batch as one. The address check every 5 minutes is always sent.
 
 ## 0.10.0 (2026-11-12)
