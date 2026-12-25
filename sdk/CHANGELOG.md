@@ -57,9 +57,9 @@ Fewer, larger calls to the hub, and one bad record does not stop a run. No name 
   with the first call and are never counted twice.
 - The records of a call are sorted by id, so two runs that write the same ids do not block each other. A repeated id keeps its last value.
 - A record that cannot be stored (NaN, a datetime, half of a surrogate pair, or one the hub answers 422 for) is left out and reported:
-  a line in the log, `hub.failure("record", <id>, <reason>)` and the metric `record_rejected`. Before, it stopped the run after 15 s of
-  retries. **An item can now be "done" with a reported record missing.** After 25 such records in a run (`HubClient.MAX_REJECTED`) the
-  flush raises, as before.
+  a line in the log, `hub.failure("record", <id>, <reason>)` and the metric `record_rejected`. Before, it stopped the run (NaN
+  and broken text: after 15 s of retries). **An item can now be "done" with a reported record missing.** The flush still raises when a
+  run has more than 25 such records (`HubClient.MAX_REJECTED`) or more of them than records it stored; the good records are stored first.
 - A flush with more than 500 failures or 2,000 cleared failures sends all of them; before, `close()` could leave some behind.
 - `scrape-check` fails when a task's record was left out this way.
 

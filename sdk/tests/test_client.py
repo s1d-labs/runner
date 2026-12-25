@@ -202,11 +202,38 @@ def test_a_422_for_the_counters_or_another_refusal_never_drops_a_record(monkeypa
 
 def test_a_scraper_whose_every_record_is_bad_still_stops(monkeypatch):
     c = make_client(monkeypatch, [])
-    hub_that_stores(c)
-    with pytest.raises(RuntimeError, match="after 25 others"):
+    stored = hub_that_stores(c)
+    c.record("a", {"v": float("nan")})
+    for _ in range(2):                                                           # nothing stored in this run: no item may be marked done
+        with pytest.raises(RuntimeError, match="stored 0 records and left out 0"):
+            c.complete(["item"])
+    assert not any("keys" in b for b in stored) and [r["record_id"] for r in c.pending] == ["a"]
+
+
+@pytest.mark.parametrize("by_hub", [False, True])
+def test_the_26th_bad_record_of_a_run_stops_it_and_the_good_ones_and_the_reports_are_sent(monkeypatch, by_hub):
+    c = make_client(monkeypatch, [])
+    refused = shc.HubRejected("hub rejected: 422", 422)
+    stored = hub_that_stores(c, lambda body, n: refused if by_hub and any(r["data"] == "bad" for r in body.get("records", [])) else None)
+    c.error(3)
+    with pytest.raises(RuntimeError, match="stored 220 records and left out 25"):
         for i in range(250):
-            c.record(i, {"v": float("nan")})
-    assert c.rejected == 25
+            c.record(i, ("bad" if by_hub else float("nan")) if i < 30 else i)
+    assert sorted(ids(stored), key=int) == [str(i) for i in range(30, 250)] and len(c.pending) == 5
+    with pytest.raises(RuntimeError):
+        c.flush()                                                                # as close() does: still stops, but the reports go out
+    assert sum(len(b.get("failures", [])) for b in stored) == 25 and sum(b.get("errors", 0) for b in stored) == 3
+
+
+def test_an_answer_that_is_not_json_is_tried_again(monkeypatch):
+    monkeypatch.setenv("SCRAPE_HUB_TOKEN", "x")
+    monkeypatch.setattr(shc.time, "sleep", lambda s: None)
+    page, good = shc.requests.Response(), shc.requests.Response()
+    page.status_code = good.status_code = 200
+    page._content, good._content = b"<html>busy</html>", b'{"ok": true}'
+    a, answers = shc._Auth("http://127.0.0.1:9"), [page, good]
+    monkeypatch.setattr(a.s, "request", lambda *x, **k: answers.pop(0))
+    assert a.call("POST", "/x", {}) == {"ok": True} and not answers
 
 
 def test_a_body_that_cannot_be_encoded_is_not_retried(monkeypatch):

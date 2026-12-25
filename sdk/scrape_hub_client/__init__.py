@@ -104,7 +104,9 @@ class _Auth:
                 if r.status_code in (401, 403, 404, 422):
                     raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code)
                 last = RuntimeError(f"hub {path}: {r.status_code}")
-            except requests.exceptions.InvalidJSONError:   # the body cannot be sent as JSON (NaN): the same on every try
+            except requests.exceptions.JSONDecodeError as e:   # the answer is not JSON (a proxy's error page): try again
+                last = e
+            except requests.exceptions.InvalidJSONError:   # our body cannot be sent as JSON (NaN): the same on every try
                 raise
             except requests.RequestException as e:
                 last = e
@@ -185,8 +187,10 @@ class HubClient(_Auth):
     # record() sends once this many records or bytes wait, and no call carries more (one larger record goes alone). A call costs almost
     # the same with 0 or 25 records, so small batches mostly wait for the round trip. A family can set HubClient.FLUSH_RECORDS = 25.
     FLUSH_RECORDS, FLUSH_BYTES = 250, 1_000_000
-    MAX_REJECTED = 25                      # records one run may drop as unusable; one more raises: then the scraper is wrong, not a record
-    rejected = _pending_bytes = 0
+    # Records one run may leave out as unusable: at most this many, and never more than it has stored. One more raises, as then the
+    # scraper is wrong, not a record.
+    MAX_REJECTED = 25
+    rejected = _stored = _pending_bytes = 0
 
     def __init__(self, project, job_index=0, total_jobs=1, hub_url=None, note=""):
         super().__init__(hub_url)
@@ -250,8 +254,8 @@ class HubClient(_Auth):
     def _reject(self, rec, why):
         """Report a record the hub can never store, instead of sending it again and again."""
         with self.lock:
-            if self.rejected >= self.MAX_REJECTED:
-                raise RuntimeError(f"record {rec['record_id']!a} cannot be stored ({why!a}), after {self.rejected} others in this run")
+            if self.rejected >= min(self.MAX_REJECTED, self._stored):
+                raise RuntimeError(f"record {rec['record_id']!a} cannot be stored ({why!a}); this run stored {self._stored} records and left out {self.rejected}")
             self.rejected += 1
         rid, why = (str(x).encode("utf-8", "replace").decode() for x in (rec["record_id"], why))
         print(f"[hub] record {rid[:200]} not stored: {why[:300]}", flush=True)
@@ -259,7 +263,8 @@ class HubClient(_Auth):
         self.metric("record_rejected")
 
     def _parts(self, recs):
-        """recs in lists of at most FLUSH_RECORDS and about FLUSH_BYTES, in order, without those that cannot be encoded."""
+        """(parts, bad): recs in lists of at most FLUSH_RECORDS and about FLUSH_BYTES, in order, and [(record, reason)] for those that
+        cannot be encoded."""
         parts, bad, size = [[]], [], 0
         for rec in recs:
             try:
@@ -272,9 +277,7 @@ class HubClient(_Auth):
                 size = 0
             parts[-1].append(rec)
             size += n
-        for rec, why in bad:
-            self._reject(rec, why)
-        return parts
+        return parts, bad
 
     def flush(self, note=None):
         with self.lock:
@@ -287,9 +290,9 @@ class HubClient(_Auth):
         if not (recs or err or blk or met or note or fails or clr):
             return
         counts = {"errors": err, "blocked": blk, "note": note, "metrics": met, "failures": fails, "clear": clr}
-        parts = [recs]                     # what is not stored yet
+        parts, bad = [recs], []            # what is not stored yet, and what never can be
         try:
-            parts = self._parts(recs)
+            parts, bad = self._parts(recs)
             while parts:
                 part, t0 = parts[0], time.time()
                 try:
@@ -304,15 +307,19 @@ class HubClient(_Auth):
                     elif len(part) > 1:
                         parts[:1] = [part[:len(part) // 2], part[len(part) // 2:]]
                     else:
-                        self._reject(part[0], e)
-                        parts.pop(0)
+                        bad.append((parts.pop(0)[0], str(e)))
                     continue
                 self._last_ms = int((time.time() - t0) * 1000)   # reported with the next batch
                 parts.pop(0)
                 counts = None                                    # they travel once, with the first call
+                with self.lock:
+                    self._stored += len(part)
+            while bad:                                           # last, so that the good records are stored even if this raises
+                self._reject(*bad[0])
+                bad.pop(0)
         except Exception:
             with self.lock:  # keep the data for the next flush
-                self.pending = [r for p in parts for r in p] + self.pending
+                self.pending = [r for p in parts for r in p] + [r for r, _ in bad] + self.pending
                 if counts:
                     self.errors += err
                     self.blocked += blk
