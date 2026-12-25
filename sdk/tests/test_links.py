@@ -68,6 +68,7 @@ def test_an_error_of_a_shared_link_call_reaches_every_thread(monkeypatch):
 
     def call(method, path, body=None, retries=4):
         calls.append(1)
+        shc.threading.Event().wait(0.05)                                # as in link_client: else a thread can end before the next one starts
         raise RuntimeError("hub down")
     c.call = call
 
