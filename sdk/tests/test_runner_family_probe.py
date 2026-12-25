@@ -34,3 +34,11 @@ def test_the_checkout_is_skipped_only_on_a_clear_answer(tmp_path, code, stderr, 
     # bash -e: how GitHub runs a `run:` step
     subprocess.run(["bash", "-e", "-c", probe_script()], env=env, check=True, timeout=30)
     assert out.read_text() == ("skip=true\n" if skip else "")
+
+
+def test_a_skipped_or_failed_checkout_leads_to_the_hub_step():
+    steps = WORKFLOW.read_text().split("        id: probe\n", 1)[1].split("\n      - ")
+    probe, checkout, hub = steps[:3]
+    assert "continue-on-error: true" in probe
+    assert "id: famco" in checkout and "if: steps.probe.outputs.skip != 'true'" in checkout
+    assert hub.startswith("name: Family code from the hub") and "if: steps.famco.outcome != 'success'" in hub
