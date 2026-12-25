@@ -279,3 +279,21 @@ def test_no_pool_entry_at_all_still_fails(tmp_path, site):  # noqa: F811
     assert check.main(["--dir", str(d), "--items", "1", "--timeout", "30"]) == 1
     rows = json.loads((d / ".scrape-check/report.json").read_text())
     assert [r for r in rows if r["check"] == "pool entries"][0]["level"] == "FAIL"
+
+
+def test_the_test_hub_knows_the_records_of_a_project(tmp_path, monkeypatch):
+    from scrape_hub_client.testhub import TestHub
+    hub = TestHub(store_dir=tmp_path / "up").start()
+    monkeypatch.setenv("SCRAPE_HUB_TOKEN", "t")
+    monkeypatch.setattr(shc.HubClient, "_egress_ip", staticmethod(lambda: ""))
+    try:
+        shc.register_project("demo-k", hub_url=hub.url)
+        c = shc.HubClient("demo-k", hub_url=hub.url)
+        c.record("a", {"n": 1})
+        c.record("b", {"n": 2})
+        c.flush()
+        assert set(c.known(["b", "x", "a"])) == {"a", "b"} and not c.known(["x"])
+        c.close()
+        assert not [e for e in hub.state["events"] if e["kind"] == "rejected"]
+    finally:
+        hub.stop()

@@ -59,6 +59,7 @@ Never move or delete an `sdk-vX.Y.Z` tag.
   task ran twice), because the pool runs the project from the same runners.
 - Every other answer, a wrong host name, a TLS error, `--item`, or a proxy in the environment: the task runs as before.
 - `--require-site` runs the task in every case.
+- The test hub answers `known-records` like the hub, so a task that uses `HubClient.known()` passes `scrape-check`.
 
 ## 0.15.0 (not released)
 
