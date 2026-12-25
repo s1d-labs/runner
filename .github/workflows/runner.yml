@@ -102,8 +102,23 @@ jobs:
           repository: s1d-labs/runner
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Is the family repo public?   # the checkout of a private one fails only after 3 tries (30 s)
+        id: probe
+        continue-on-error: true
+        env:
+          FAMILY: ${{ needs.plan.outputs.family }}
+        run: |
+          # only a clear "log in" or "no such repo" skips the checkout; after any other error (timeout, DNS, 429, 5xx) it runs as usual
+          if err=$(LC_ALL=C GIT_TERMINAL_PROMPT=0 timeout 15 git -c credential.helper= ls-remote "https://github.com/s1d-labs/$FAMILY" HEAD 2>&1 >/dev/null); then
+            echo "family $FAMILY: public"
+          elif grep -qE "could not read Username|[Rr]epository .*not found" <<< "$err"; then
+            echo "family $FAMILY: no public repo, its code comes from the hub"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "family $FAMILY: no clear answer, trying the checkout: $err"
+          fi
       - uses: actions/checkout@v6      # the family's own code: always a repo of the s1d-labs org
         id: famco
+        if: steps.probe.outputs.skip != 'true'
         continue-on-error: true          # private family repos can not be checked out without a token: the hub hands out their code
         with:
           repository: s1d-labs/${{ needs.plan.outputs.family }}
