@@ -239,6 +239,8 @@ def judge_run(rep, hub, project, code, secs, events, items_n, pause_s, out, labe
     completes = [e for e in events if e["kind"] == "complete"]
     done_keys = {k for e in completes if e["status"] == "done" for k in e["keys"]}
     failed_keys = {k for e in completes if e["status"] == "failed" for k in e["keys"]}
+    queue = hub.state["queue"].get(project, {})
+    back_keys = {k for k in got if k in queue and queue[k]["status"] == "pending"}       # given back, and not claimed again
     finishes = [e for e in events if e["kind"] == "run-finish"]
     rejected = [e for e in events if e["kind"] == "rejected"]
     batches = [e for e in events if e["kind"] == "batch"]
@@ -260,13 +262,15 @@ def judge_run(rep, hub, project, code, secs, events, items_n, pause_s, out, labe
             rep.add("WARN", f"[{label}] polling while paused", f"{len(during)} claims in {pause_s:.0f} s; a few seconds' sleep between checks is gentler on the hub")
     rep.ok(len(got) == items_n, f"[{label}] claims the queue items", f"{len(got)} of {items_n}",
            f"{len(got)} of {items_n}: it stopped before the queue was empty (or never called hub.claim)")
-    open_ = [k for k in got if k not in done_keys | failed_keys]
-    rep.ok(not open_, f"[{label}] completes every item it claims", f"{len(done_keys)} done, {len(failed_keys)} failed",
+    open_ = [k for k in got if k not in done_keys | failed_keys | back_keys]
+    rep.ok(not open_, f"[{label}] completes every item it claims",
+           f"{len(done_keys)} done, {len(failed_keys)} failed" + (f", {len(back_keys)} given back" if back_keys else ""),
            f"{len(open_)} left claimed: {open_[:3]} (call hub.complete(keys, 'done' or 'failed'))")
-    errors = "; ".join({hub.state["queue"][project][k]["error"] for k in failed_keys if k in hub.state["queue"].get(project, {})})[:300]
-    rep.ok(bool(done_keys) or not got, f"[{label}] at least one item done", "",
-           f"all {len(failed_keys)} failed; errors: {errors}" if failed_keys else "no item was marked done")
     recs = {rid: r for rid, r in hub.state["records"].get(project, {}).items() if r["run"] in {e["run"] for e in runs}}
+    errors = "; ".join({queue[k]["error"] for k in failed_keys | back_keys if k in queue})[:300]
+    rep.ok(bool(done_keys) or not got, f"[{label}] at least one item done", "",
+           f"{len(failed_keys)} failed, {len(back_keys)} given back; errors: {errors}" if failed_keys or back_keys else "no item was marked done",
+           warn=bool(back_keys and recs and not failed_keys))      # a capped test run stores records and gives its items back
     rep.ok(bool(recs), f"[{label}] stores records", f"{len(recs)} record(s)", "no records stored (hub.record(id, data))", warn=not done_keys)
     lost = hub.state["metrics"].get(project, {}).get("record_rejected", 0)
     if lost:
