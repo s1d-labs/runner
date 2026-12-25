@@ -306,7 +306,10 @@ class HubClient(_Auth):
 
     # Upload links: worker threads ask at almost the same moment, so requests arriving within LINK_WAIT seconds of each other are sent to
     # the hub as one call (up to LINK_MAX files). At thousands of records a minute this cuts the hub's request load several times over.
-    LINK_WAIT, LINK_MAX = 0.2, 250
+    # A thread that is the only one to ask does not wait: nobody can join it. The hub refuses a call with more than LINK_LIMIT files.
+    LINK_WAIT, LINK_MAX, LINK_LIMIT = 0.2, 250, 300
+    LINK_ALONE = 30                        # seconds without a second thread before a thread counts as the only one
+    _link_thread, _link_shared = None, 0.0     # the thread that asked last, and when two different threads last asked in turn
 
     def _links(self, files):
         if not hasattr(self, "_link_q"):
@@ -315,6 +318,11 @@ class HubClient(_Auth):
                     import queue
                     self._link_q = queue.Queue()
                     threading.Thread(target=self._link_loop, daemon=True).start()
+        me = threading.get_ident()
+        with self.lock:
+            if self._link_thread not in (None, me):
+                self._link_shared = time.time()
+            self._link_thread = me
         done, box = threading.Event(), {}
         self._link_q.put((files, done, box))
         done.wait()
@@ -324,17 +332,22 @@ class HubClient(_Auth):
 
     def _link_loop(self):
         import queue
+        held = None                        # a request that did not fit in the last call
         while True:
-            batch = [self._link_q.get()]
-            deadline = time.time() + self.LINK_WAIT
-            while sum(len(f) for f, _, _ in batch) < self.LINK_MAX:
-                left = deadline - time.time()
-                if left <= 0:
-                    break
+            batch, held = [held or self._link_q.get()], None
+            n = len(batch[0][0])
+            alone = time.time() - self._link_shared > self.LINK_ALONE
+            deadline = time.time() + (0 if alone else self.LINK_WAIT)
+            while n < self.LINK_MAX:
                 try:
-                    batch.append(self._link_q.get(timeout=left))
+                    more = self._link_q.get(timeout=max(0, deadline - time.time()))     # after the deadline: only what already waits
                 except queue.Empty:
                     break
+                if n + len(more[0]) > self.LINK_LIMIT:
+                    held = more
+                    break
+                batch.append(more)
+                n += len(more[0])
             try:
                 links = self.call("POST", f"/api/v1/runs/{self.run_id}/upload-urls", {"files": [x for f, _, _ in batch for x in f]})["urls"]
                 i = 0
