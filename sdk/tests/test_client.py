@@ -78,6 +78,7 @@ def test_upload_link_requests_from_many_threads_go_to_the_hub_together(monkeypat
 
     def fake_call(method, path, body=None, retries=4):
         calls.append(len(body["files"]))
+        shc.threading.Event().wait(0.05)                                # a hub that takes some time (time.sleep is switched off here)
         return {"urls": [{"path": f["path"], "key": "proj/" + f["path"], "url": "https://b2/" + f["path"], "headers": {}} for f in body["files"]]}
     c.call = fake_call
     monkeypatch.setattr(c._storage, "put", lambda url, data, headers, timeout: FakeResp(200, hashlib.md5(data).hexdigest()))
