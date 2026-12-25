@@ -46,6 +46,7 @@ def test_two_part_messages_do_not_wait_for_an_ack():
             for i in range(ROUNDS):
                 got.append(read_exact(s, HEAD + BODY))
                 send_in_two(s, message(i, "a"))
+            got.append(s.recv(1))           # the client's end is passed on, so the last bytes up are counted
 
     t = threading.Thread(target=serve, daemon=True)
     t.start()
@@ -59,12 +60,13 @@ def test_two_part_messages_do_not_wait_for_an_ack():
                 send_in_two(c, message(i, "q"))
                 answers.append(read_exact(c, HEAD + BODY))
                 took.append(time.perf_counter() - t0)
-            assert c.recv(1) == b""         # the server's end is passed on, so the last bytes are counted
+            c.shutdown(socket.SHUT_WR)
+            assert c.recv(1) == b""         # the server's end is passed on, so the last bytes down are counted
         t.join(timeout=10)
     finally:
         relay.stop()
         srv.close()
-    assert got == [message(i, "q") for i in range(ROUNDS)]
+    assert got == [message(i, "q") for i in range(ROUNDS)] + [b""]
     assert answers == [message(i, "a") for i in range(ROUNDS)]
     n = ROUNDS * (HEAD + BODY)
     assert relay.totals()[:2] == (n, n)
