@@ -480,3 +480,132 @@ def test_flush_sends_all_failures_that_wait(monkeypatch):
         c.failure("page", i, "gone")
     c.flush()
     assert [len(b["failures"]) for b in stored] == [500, 500, 200]
+
+
+# -- heartbeat, pause, close ----------------------------------------------------------------------------------------------------------
+class Beats:
+    """Stands in for client._stop: lets the heartbeat loop run n times without waiting."""
+    def __init__(self, n):
+        self.n, self.waits = n, []
+
+    def wait(self, s):
+        self.waits.append(s)
+        return len(self.waits) > self.n
+
+    def is_set(self):
+        return False
+
+
+def test_a_batch_replaces_the_heartbeat_and_a_failed_batch_does_not(monkeypatch):
+    c, sent, before = make_client(monkeypatch, []), [], {1: "ok", 2: "fail", 10: "ok"}
+    c._egress_ip = lambda: "192.0.2.1"
+    c._stop, c._beat_sending, tries = Beats(11), shc.threading.Lock(), {}
+
+    def flush():
+        what = before.get(len(c._stop.waits))
+        if what == "fail":
+            raise RuntimeError("hub down")
+        return what == "ok"
+    c.flush = flush
+
+    def call(method, path, body=None, retries=4):
+        sent.append((len(c._stop.waits), path.rsplit("/", 1)[1], body))
+        tries[len(c._stop.waits)] = retries
+    c.call = call
+    c._heartbeat_loop()
+    assert set(c._stop.waits) == {30}
+    assert [n for n, _, _ in sent] == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]            # not 1; 2 although its batch failed
+    assert [n for n, _, body in sent if body == {"egress_ip": "192.0.2.1"}] == [10]   # with the address, batch or not
+    assert [n for n, r in tries.items() if r != 4] == [2] and tries[2] == 1           # one try after a batch that failed 4 times
+
+
+@pytest.mark.parametrize("value,seconds", [(None, 30), ("", 30), ("1", 1), ("0", 1), ("-5", 1), ("3600", 60), ("soon", 30)])
+def test_heartbeat_interval_from_the_environment_is_kept_in_bounds(monkeypatch, value, seconds):
+    monkeypatch.delenv("SCRAPE_HEARTBEAT_S", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SCRAPE_HEARTBEAT_S", value)
+    assert shc._heartbeat_s() == seconds
+
+
+def beating_client(monkeypatch, call):
+    c = make_client(monkeypatch, [])
+    monkeypatch.setattr(shc, "_heartbeat_s", lambda: 0.01)
+    c.call, c._stop, c._beat_sending = call, shc.threading.Event(), shc.threading.Lock()
+    return c, shc.threading.Thread(target=c._heartbeat_loop, daemon=True)
+
+
+def test_close_waits_for_a_batch_the_heartbeat_is_still_sending(monkeypatch):
+    landed, sending = [], shc.threading.Event()
+
+    def call(method, path, body=None, retries=4):
+        if path.endswith("/batches"):
+            sending.set()
+            shc.threading.Event().wait(0.3)                      # a slow hub
+        landed.append(path.rsplit("/", 1)[1])
+        return {}
+    c, beat = beating_client(monkeypatch, call)
+    c.record("r1", {})
+    beat.start()
+    assert sending.wait(5)
+    c.close()
+    assert landed == ["batches", "finish"]
+    beat.join(5)
+    assert not beat.is_alive() and landed == ["batches", "finish"]      # nothing after "finish": a late batch would reopen the run
+
+
+def test_close_does_not_wait_for_a_stuck_heartbeat_call(monkeypatch):
+    landed, stuck, free = [], shc.threading.Event(), shc.threading.Event()
+
+    def call(method, path, body=None, retries=4):
+        if path.endswith("/heartbeat"):
+            stuck.set()
+            free.wait(20)
+        landed.append(path.rsplit("/", 1)[1])
+        return {}
+    c, beat = beating_client(monkeypatch, call)
+    beat.start()
+    assert stuck.wait(5)
+    c.record("r1", {})
+    t = shc.time.monotonic()
+    c.close()
+    assert shc.time.monotonic() - t < 5 and landed == ["batches", "finish"]
+    free.set()
+    beat.join(5)
+
+
+def test_a_beat_that_starts_while_the_client_closes_sends_nothing(monkeypatch):
+    landed = []
+    c, beat = beating_client(monkeypatch, lambda method, path, body=None, retries=4: landed.append(path.rsplit("/", 1)[1]) or {})
+    c.record("r1", {})
+    c._stop.wait = lambda s: False                                      # the wait ended just before close() set the stop
+    c._stop.set()
+    beat.start()
+    beat.join(5)
+    assert not beat.is_alive() and landed == [] and len(c.pending) == 1  # left for close()
+
+
+def test_wait_while_paused(monkeypatch):
+    c = make_client(monkeypatch, [])
+    c._stop = shc.threading.Event()
+    c.call = lambda *a, **k: pytest.fail("it must not call the hub")
+    assert c.wait_while_paused() is True                        # not paused: returns at once
+    c.settings = {"paused": True}
+    assert c.wait_while_paused(timeout=0.05, poll=0.01) is False
+    stop = shc.threading.Event()
+    shc.threading.Timer(0.05, stop.set).start()
+    assert c.wait_while_paused(stop) is False
+    shc.threading.Timer(0.05, lambda: setattr(c, "settings", {"paused": False})).start()
+    assert c.wait_while_paused(poll=0.01) is True
+    c.settings = {"paused": True}
+    c._stop.set()                                               # closed: settings are no longer refreshed
+    assert c.wait_while_paused(shc.threading.Event()) is False
+
+
+def test_flush_says_whether_it_sent_something(monkeypatch):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c)
+    assert c.flush() is False and stored == []
+    c.pending.extend({"record_id": f"{i:04d}", "data": {}} for i in range(300))
+    assert c.flush() is True and len(stored) == 2                # two calls
+    c.record("bad", {"v": float("nan")})
+    assert c.flush() is True and c.flush() is False              # the report of the bad record went out with the first of the two

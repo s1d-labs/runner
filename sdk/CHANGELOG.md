@@ -47,6 +47,22 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
+## 0.15.0 (not released)
+
+Existing task scripts run unchanged. `scrape-check` is about 30 s faster for a script that sleeps 30 s while paused, and about 55 s
+faster when the script uses `hub.wait_while_paused()`.
+
+- `hub.wait_while_paused(stop=None, timeout=None)`: sleeps while the hub says paused, and goes on within a second after
+  `hub.settings` says otherwise. It makes no calls to the hub. `stop` is an Event such as `stop_flag()`. True when work may go on,
+  False when it ended early (stop, timeout, client closed). `LocalHub` has it too.
+- `scrape-check` runs the task with a heartbeat of 1 s (`SCRAPE_HEARTBEAT_S`, 1 to 60), so the task sees the end of the test pause at
+  once. Real runs keep the heartbeat of 30 s: the runner drops `SCRAPE_*` names from a project's env.
+- `hub.close()` waits (at most 35 s) for a batch that the heartbeat thread is still sending. Before, the run could finish and the
+  process exit before that batch arrived, and its records were lost.
+- When sending a batch fails, the heartbeat is still sent (one try). When the heartbeat thread has just sent a batch, it leaves out the
+  heartbeat call, because the hub treats a batch as one. The address check every 5 minutes is always sent.
+- `hub.flush()` returns True when it sent something and False when nothing waited. Before, it returned None.
+
 ## 0.14.0 (not released)
 
 Fewer, larger calls to the hub, and one bad record does not stop a run. No name changed.

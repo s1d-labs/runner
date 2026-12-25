@@ -85,7 +85,8 @@ r = timed_get(hub, s, url, timeout=30)     # counts n_http, t_http_s, http_<code
 hub = LocalHub()                           # for `--local`: counters in hub.counts, records to stdout
 ```
 
-`timed_request(hub, session, method, url, ...)` and `timed_post` take any method; `count_request(hub, status, seconds)` reports a
+`hub.wait_while_paused(stop)` (0.15.0) sleeps while the hub says paused, instead of `time.sleep(30)` in a loop. True: go on; False:
+stopped. `timed_request(hub, session, method, url, ...)` and `timed_post` take any method; `count_request(hub, status, seconds)` reports a
 request made with another client. A certificate that more families need goes in `sdk/scrape_hub_client/certs/` (one per file).
 
 ## Joining the pool (members)

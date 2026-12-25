@@ -161,7 +161,10 @@ class LocalHub:
             print(f"failed {list(keys)}: {error}", file=sys.stderr)
 
     def flush(self, note=None):
-        pass
+        return False
+
+    def wait_while_paused(self, stop=None, timeout=None, poll=1.0):
+        return True                             # no hub, no pause
 
     def note(self, text):
         print(f"note: {text}", file=sys.stderr)

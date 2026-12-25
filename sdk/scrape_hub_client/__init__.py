@@ -11,7 +11,7 @@
 
 Speed is set from the dashboard and comes back on every call as `hub.settings`:
 {"threads": 4, "delay_ms": 0, "paused": False, "throttled": False, ...}. A scraper should size its concurrency from
-`hub.settings["threads"]`, sleep `delay_ms` between requests, and idle while `paused`.
+`hub.settings["threads"]`, sleep `delay_ms` between requests, and idle while `paused` (`hub.wait_while_paused(stop)`).
 
 In a workflow, grant `permissions: id-token: write`; the client then mints a short-lived OIDC token for the
 hub's audience, which is how the hub knows the real repository. Outside Actions, set SCRAPE_HUB_TOKEN (the hub's
@@ -39,7 +39,7 @@ from collections import Counter, deque
 
 import requests
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 __all__ = ["HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
@@ -61,6 +61,15 @@ class HubRejected(HubError):
 
 
 DEFAULT_SETTINGS = {"threads": 4, "delay_ms": 0, "paused": False, "auto_backoff": True, "throttled": False, "reason": ""}
+
+
+def _heartbeat_s():
+    """Seconds between heartbeats: 30, or SCRAPE_HEARTBEAT_S (1-60; scrape-check sets it). In a pool job the runner drops SCRAPE_* names
+    from a project's env, so that env can't change it. The hub hands a run's claimed items to others after 5 minutes without a call, hence the upper limit."""
+    try:
+        return min(60.0, max(1.0, float(os.environ.get("SCRAPE_HEARTBEAT_S") or 30)))
+    except ValueError:
+        return 30.0
 
 
 class _Auth:
@@ -220,6 +229,7 @@ class HubClient(_Auth):
             "project": project, "job_index": job_index, "total_jobs": total_jobs,
             "egress_ip": self._egress_ip(), "note": note})["run_id"]
         self._stop = threading.Event()
+        self._beat_sending = threading.Lock()     # held while the heartbeat thread sends a batch; close() waits for it
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
 
     @staticmethod
@@ -296,6 +306,7 @@ class HubClient(_Auth):
         return parts, bad
 
     def flush(self, note=None):
+        """Send what has been collected since the last call. True if there was something to send."""
         with self.lock:
             recs, err, blk, met = self.pending, self.errors, self.blocked, dict(self.metrics)
             fails, clr = self.failures[:500], self.cleared[:2000]
@@ -304,7 +315,7 @@ class HubClient(_Auth):
             self._pending_bytes, rejected = 0, self.rejected
             more = bool(self.failures or self.cleared)
         if not (recs or err or blk or met or note or fails or clr):
-            return
+            return False
         counts = {"errors": err, "blocked": blk, "note": note, "metrics": met, "failures": fails, "clear": clr}
         parts, bad = [recs], []            # what is not stored yet, and what never can be
         try:
@@ -345,18 +356,47 @@ class HubClient(_Auth):
             raise
         if more or self.rejected > rejected:                     # failures left over, or just reported here: send them now, not after complete()
             self.flush()
+        return True
 
     def _heartbeat_loop(self):
-        beats = 0
-        while not self._stop.wait(30):
+        every, beats = _heartbeat_s(), 0
+        ip_beats = round(300 / every)
+        while not self._stop.wait(every):
             beats += 1
+            sent, retries = False, 4
+            with self._beat_sending:
+                if self._stop.is_set():      # closed meanwhile: close() sends what is left
+                    return
+                try:
+                    sent = self.flush()
+                except Exception as e:
+                    print(f"[hub] sending a batch failed, will retry: {e}", flush=True)
+                    retries = 1              # the batch was tried up to 4 times: when the hub is down, don't do that twice per beat
+            # Re-check our own address every ~5 minutes so the hub notices if it changes mid-run.
+            check_ip = beats % ip_beats == 0
+            if self._stop.is_set() or (sent and not check_ip):      # to the hub, the batch just sent was also a heartbeat
+                continue
             try:
-                self.flush()
-                # Re-check our own address every ~5 minutes so the hub notices if it changes mid-run.
-                body = {"egress_ip": self._egress_ip()} if beats % 10 == 0 else {}
-                self.call("POST", f"/api/v1/runs/{self.run_id}/heartbeat", body)
+                self.call("POST", f"/api/v1/runs/{self.run_id}/heartbeat", {"egress_ip": self._egress_ip()} if check_ip else {},
+                          retries=retries)
             except Exception as e:
                 print(f"[hub] heartbeat failed: {e}", flush=True)
+
+    def wait_while_paused(self, stop=None, timeout=None, poll=1.0):
+        """Sleep while the hub says paused. It reads hub.settings, which the heartbeat refreshes: no calls to the hub of its own.
+        Ends early, still paused, when `stop` (an Event, e.g. from stop_flag()) is set, after `timeout` seconds, or when the client is
+        closed. True if work may go on, False if the hub still says paused.
+
+            while not stop.is_set():
+                if not hub.wait_while_paused(stop):
+                    break
+                items = hub.claim(1, steal=True, retry_failed=True)"""
+        end = None if timeout is None else time.monotonic() + timeout
+        while self.settings.get("paused"):
+            left = poll if end is None else min(poll, end - time.monotonic())
+            if left <= 0 or self._stop.is_set() or (stop or self._stop).wait(left):
+                return False
+        return True
 
     # -- queue --------------------------------------------------------------
     def claim(self, limit=1, steal=False, retry_failed=False):
@@ -583,8 +623,13 @@ class HubClient(_Auth):
     def note(self, text):
         self.call("POST", f"/api/v1/runs/{self.run_id}/heartbeat", {"note": text[:200]})
 
+    CLOSE_WAIT = 35     # seconds: a little more than one request's timeout
+
     def close(self, state="finished", note=""):
         self._stop.set()
+        sending = getattr(self, "_beat_sending", None)
+        if sending and sending.acquire(timeout=self.CLOSE_WAIT):    # a batch the heartbeat thread is sending has to land before "finish"
+            sending.release()
         try:
             self.flush()
         finally:
