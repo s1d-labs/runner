@@ -38,20 +38,24 @@ from collections import Counter
 
 import requests
 
-__version__ = "0.10.0"
-__all__ = ["HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
+__version__ = "0.11.0"
+__all__ = ["HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
 HUB_URL = os.environ.get("SCRAPE_HUB_URL", "https://scrape.s1d.me").rstrip("/")
 AUDIENCE = os.environ.get("SCRAPE_HUB_AUDIENCE", HUB_URL)
 
 
-class HubRejected(RuntimeError):
-    """The hub refused the call (401, 403, 404 or 422): retrying will not help. `status` is the HTTP code."""
+class HubError(RuntimeError):
+    """The hub answered with an error. `status` is the HTTP code, for example 507 when the project's bucket is full."""
 
     def __init__(self, message, status=None):
         super().__init__(message)
         self.status = status
+
+
+class HubRejected(HubError):
+    """The hub refused the call (401, 403, 404 or 422): retrying will not help."""
 
 
 DEFAULT_SETTINGS = {"threads": 4, "delay_ms": 0, "paused": False, "auto_backoff": True, "throttled": False, "reason": ""}
@@ -103,10 +107,15 @@ class _Auth:
                     return out
                 if r.status_code in (401, 403, 404, 422):
                     raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code)
-                last = RuntimeError(f"hub {path}: {r.status_code}")
+                last = HubError(f"hub {path}: {r.status_code} {r.text[:200]}", r.status_code)
+                if r.status_code in (400, 409, 413, 507):   # as final as the four above, but not a HubRejected: a full bucket (507)
+                    raise last                              # must not look like one bad item to callers that catch HubRejected
             except requests.RequestException as e:
+                if isinstance(e, requests.exceptions.InvalidJSONError) and not isinstance(e, requests.exceptions.JSONDecodeError):
+                    raise                                   # our body can't be encoded (NaN); a garbled answer is still retried
                 last = e
-            time.sleep(2 ** i)
+            if i < retries - 1:
+                time.sleep(2 ** i)
         raise last
 
 
