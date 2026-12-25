@@ -47,6 +47,22 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
+## 0.14.0 (not released)
+
+Fewer, larger calls to the hub, and one bad record does not stop a run. No name changed.
+
+- `record()` sends when 250 records or about 1 MB wait (before: 25 records). `flush()` sends what waits in calls of at most that size.
+  `complete()`, `close()` and the 30 s heartbeat send what is left, as before. A family can go back with `HubClient.FLUSH_RECORDS = 25`.
+- When one call of a `flush()` fails, only the records that are not stored yet wait for the next flush. The counters and failures go
+  with the first call and are never counted twice.
+- The records of a call are sorted by id, so two runs that write the same ids do not block each other. A repeated id keeps its last value.
+- A record that cannot be stored (NaN, a datetime, half of a surrogate pair, or one the hub answers 422 for) is left out and reported:
+  a line in the log, `hub.failure("record", <id>, <reason>)` and the metric `record_rejected`. Before, it stopped the run.
+  **An item can now be "done" with a reported record missing.** The flush still raises when a run has more than 25 such records
+  (`HubClient.MAX_REJECTED`) or more of them than records it stored; the good records are stored first.
+- A flush with more than 500 failures or 2,000 cleared failures sends all of them; before, `close()` could leave some behind.
+- `scrape-check` fails when a task's record was left out this way.
+
 ## 0.13.0 (not released)
 
 - A call that the hub answers with 400, 409, 413 or 507 (bucket full) raises at once. Before, it was sent 4 times and raised after 15 s.

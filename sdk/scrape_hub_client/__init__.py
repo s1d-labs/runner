@@ -39,7 +39,7 @@ from collections import Counter, deque
 
 import requests
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 __all__ = ["HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
@@ -180,6 +180,16 @@ def replace_queue(project, remove, add, hub_url=None):
     return _Auth(hub_url).call("POST", f"/api/v1/projects/{project}/queue/replace", {"remove": list(remove), "add": list(add)})
 
 
+def _wire_size(rec):
+    """Bytes this record takes in a batch. ValueError, TypeError or RecursionError: the hub cannot store it (NaN, a datetime, half of a
+    surrogate pair)."""
+    js = requests.compat.json              # the encoder requests uses for the call itself
+    text = js.dumps(rec, allow_nan=False)
+    if "\\ud" in text:                     # maybe a surrogate; pairs are fine (loads joins them), a lone one fails here
+        js.dumps(js.loads(text), ensure_ascii=False).encode()
+    return len(text)
+
+
 def _storage_session():
     """The Session for uploads: apart from the one for the hub, so the hub's token never goes to storage. Threads share its open connections."""
     s = requests.Session()
@@ -189,6 +199,14 @@ def _storage_session():
 
 
 class HubClient(_Auth):
+    # record() sends once this many records or bytes wait, and no call carries more (one larger record goes alone). A call costs almost
+    # the same with 0 or 25 records, so small batches mostly wait for the round trip. A family can set HubClient.FLUSH_RECORDS = 25.
+    FLUSH_RECORDS, FLUSH_BYTES = 250, 1_000_000
+    # Records one run may leave out as unusable: at most this many, and never more than it has stored. One more raises, as then the
+    # scraper is wrong, not a record.
+    MAX_REJECTED = 25
+    rejected = _stored = _pending_bytes = 0
+
     def __init__(self, project, job_index=0, total_jobs=1, hub_url=None, note=""):
         super().__init__(hub_url)
         self.project, self.job_index, self.total_jobs = project, job_index, total_jobs
@@ -213,9 +231,15 @@ class HubClient(_Auth):
 
     # -- reporting ----------------------------------------------------------
     def record(self, record_id, data):
+        rec = {"record_id": str(record_id), "data": data}
+        try:
+            size = _wire_size(rec)
+        except (ValueError, TypeError, RecursionError):
+            size = 0                       # flush() reports it
         with self.lock:
-            self.pending.append({"record_id": str(record_id), "data": data})
-            full = len(self.pending) >= 25
+            self.pending.append(rec)
+            self._pending_bytes += size
+            full = len(self.pending) >= self.FLUSH_RECORDS or self._pending_bytes >= self.FLUSH_BYTES
         if full:
             self.flush()
 
@@ -243,29 +267,84 @@ class HubClient(_Auth):
         with self.lock:
             self.cleared.append({"kind": kind, "key": str(key)[:300]})
 
+    def _reject(self, rec, why):
+        """Report a record the hub can never store, instead of sending it again and again."""
+        with self.lock:
+            if self.rejected >= min(self.MAX_REJECTED, self._stored):
+                raise RuntimeError(f"record {rec['record_id']!a} cannot be stored ({why!a}); this run stored {self._stored} records and left out {self.rejected}")
+            self.rejected += 1
+        rid, why = (str(x).encode("utf-8", "replace").decode() for x in (rec["record_id"], why))
+        print(f"[hub] record {rid[:200]} not stored: {why[:300]}", flush=True)
+        self.failure("record", rid or "(empty id)", why)
+        self.metric("record_rejected")
+
+    def _parts(self, recs):
+        """(parts, bad): recs in lists of at most FLUSH_RECORDS and about FLUSH_BYTES, in order, and [(record, reason)] for those that
+        cannot be encoded."""
+        parts, bad, size = [[]], [], 0
+        for rec in recs:
+            try:
+                n = _wire_size(rec)
+            except (ValueError, TypeError, RecursionError) as e:
+                bad.append((rec, f"{type(e).__name__}: {e}"))
+                continue
+            if parts[-1] and (len(parts[-1]) >= self.FLUSH_RECORDS or size + n > self.FLUSH_BYTES):
+                parts.append([])
+                size = 0
+            parts[-1].append(rec)
+            size += n
+        return parts, bad
+
     def flush(self, note=None):
         with self.lock:
             recs, err, blk, met = self.pending, self.errors, self.blocked, dict(self.metrics)
             fails, clr = self.failures[:500], self.cleared[:2000]
             self.failures, self.cleared = self.failures[500:], self.cleared[2000:]
             self.pending, self.errors, self.blocked, self.metrics = [], 0, 0, Counter()
+            self._pending_bytes, rejected = 0, self.rejected
+            more = bool(self.failures or self.cleared)
         if not (recs or err or blk or met or note or fails or clr):
             return
-        t0 = time.time()
+        counts = {"errors": err, "blocked": blk, "note": note, "metrics": met, "failures": fails, "clear": clr}
+        parts, bad = [recs], []            # what is not stored yet, and what never can be
         try:
-            self.call("POST", f"/api/v1/runs/{self.run_id}/batches",
-                      {"records": recs, "errors": err, "blocked": blk, "note": note, "metrics": met,
-                       "failures": fails, "clear": clr, "latency_ms": getattr(self, "_last_ms", 0)})
-            self._last_ms = int((time.time() - t0) * 1000)   # reported with the next batch
+            parts, bad = self._parts(recs)
+            while parts:
+                part, t0 = parts[0], time.time()
+                try:
+                    # sorted: two runs that write the same ids then lock them in the same order (a repeated id keeps its last value)
+                    self.call("POST", f"/api/v1/runs/{self.run_id}/batches",
+                              {"records": sorted(part, key=lambda r: str(r["record_id"])), **(counts or {}), "latency_ms": getattr(self, "_last_ms", 0)})
+                except HubRejected as e:
+                    if e.status != 422 or not part:
+                        raise
+                    if counts:
+                        parts.insert(0, [])                                  # the counters alone: if those are refused, no record is to blame
+                    elif len(part) > 1:
+                        parts[:1] = [part[:len(part) // 2], part[len(part) // 2:]]
+                    else:
+                        bad.append((parts.pop(0)[0], str(e)))
+                    continue
+                self._last_ms = int((time.time() - t0) * 1000)   # reported with the next batch
+                parts.pop(0)
+                counts = None                                    # they travel once, with the first call
+                with self.lock:
+                    self._stored += len(part)
+            while bad:                                           # last, so that the good records are stored even if this raises
+                self._reject(*bad[0])
+                bad.pop(0)
         except Exception:
             with self.lock:  # keep the data for the next flush
-                self.pending = recs + self.pending
-                self.errors += err
-                self.blocked += blk
-                self.metrics.update(met)
-                self.failures = fails + self.failures
-                self.cleared = clr + self.cleared
+                self.pending = [r for p in parts for r in p] + [r for r, _ in bad] + self.pending
+                if counts:
+                    self.errors += err
+                    self.blocked += blk
+                    self.metrics.update(met)
+                    self.failures = fails + self.failures
+                    self.cleared = clr + self.cleared
             raise
+        if more or self.rejected > rejected:                     # failures left over, or just reported here: send them now, not after complete()
+            self.flush()
 
     def _heartbeat_loop(self):
         beats = 0
