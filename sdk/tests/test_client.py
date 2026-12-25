@@ -91,3 +91,137 @@ def test_upload_link_requests_from_many_threads_go_to_the_hub_together(monkeypat
     assert sum(calls) == 24 and len(calls) <= 3                         # 12 records' links in a handful of hub calls, not 12
     for i in range(12):                                                  # and each thread got exactly its own links back
         assert [u["key"] for u in out[i]] == [f"proj/pages/t{i}.json.gz", f"proj/docs/t{i}/01_a.pdf"]
+
+
+# -- flush(): parts, failed sends, bad records -----------------------------------------------------------------------------------------
+def hub_that_stores(c, refuse=lambda body, n: None):
+    """Give client c a hub that keeps the batches it accepts. refuse(body, n) may return an exception for the n-th call."""
+    stored = []
+    n = shc.Counter()
+
+    def call(method, path, body=None, retries=4):
+        n["calls"] += 1
+        e = refuse(body, n["calls"])
+        if e:
+            raise e
+        stored.append(body)
+        return {}
+    c.call = call
+    return stored
+
+
+def ids(stored):
+    return [r["record_id"] for b in stored for r in b["records"]]
+
+
+def test_record_sends_at_250_records_or_1_mb_and_a_family_can_change_it(monkeypatch):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c)
+    for i in range(251):
+        c.record(i, {})
+    assert [len(b["records"]) for b in stored] == [250] and len(c.pending) == 1
+    for i in range(3):
+        c.record(f"big{i}", {"t": "x" * 400_000})
+    assert len(stored) == 3 and c.pending == []                                  # 1.2 MB waited: sent as two calls
+    c.FLUSH_RECORDS = 25
+    for i in range(25):
+        c.record(i, {})
+    assert len(stored[-1]["records"]) == 25
+
+
+def test_flush_splits_what_a_caller_put_in_pending_itself(monkeypatch):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c)
+    c.pending.extend({"record_id": f"{i:04d}", "data": {}} for i in range(600))
+    c.pending.append({"record_id": "9999", "data": "x" * 1_500_000})             # over the limit by itself: goes alone
+    c.flush()
+    assert [len(b["records"]) for b in stored] == [250, 250, 100, 1] and len(set(ids(stored))) == 601
+
+
+def test_when_a_later_call_fails_only_its_records_wait_and_the_counters_are_not_sent_again(monkeypatch):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c, lambda body, n: RuntimeError("hub down") if n == 2 else None)
+    c.pending.extend({"record_id": f"{i:04d}", "data": {}} for i in range(600))
+    c.error(3), c.block(2), c.metric("n_http", 7), c.failure("page", "p", "gone"), c.clear_failure("page", "q")
+    with pytest.raises(RuntimeError):
+        c.complete(["item"])
+    assert len(stored) == 1 and len(c.pending) == 350                            # and complete() did not mark the item done
+    c.pending.append({"record_id": "new", "data": {}})
+    c.complete(["item"])
+    assert stored.pop() == {"keys": ["item"], "status": "done", "error": "", "fetched": None}
+    assert ids(stored) == [f"{i:04d}" for i in range(600)] + ["new"]
+    assert [sum(b.get(k, 0) for b in stored) for k in ("errors", "blocked")] == [3, 2]
+    assert [b["metrics"] for b in stored if b.get("metrics")] == [{"n_http": 7}]
+    assert [len(b.get(k, [])) for b in stored for k in ("failures", "clear")] == [1, 1, 0, 0, 0, 0]
+
+
+def test_records_go_in_id_order_and_a_repeated_id_keeps_its_last_value_last(monkeypatch):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c)
+    for rid, v in (("b", 1), ("a", 1), ("b", 2), ("a", 2)):
+        c.record(rid, v)
+    c.flush()
+    assert [(r["record_id"], r["data"]) for r in stored[0]["records"]] == [("a", 1), ("a", 2), ("b", 1), ("b", 2)]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), shc.threading, "broken \ud800 text"])
+def test_a_record_that_cannot_be_encoded_is_reported_and_the_others_are_stored(monkeypatch, bad):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c)
+    for i in range(250):
+        c.record(i, {"v": bad if i == 77 else "fine \U0001f600 😀"})     # a pair written as two halves is good text
+    assert len(ids(stored)) == 249 and "77" not in ids(stored) and c.pending == []
+    (f,) = [f for b in stored for f in b["failures"]]
+    assert (f["kind"], f["key"]) == ("record", "77") and f["reason"]
+    assert sum(b["metrics"].get("record_rejected", 0) for b in stored) == 1
+
+
+def test_a_record_the_hub_refuses_is_found_by_halves_and_the_counters_go_once(monkeypatch):
+    c = make_client(monkeypatch, [])
+    calls = []
+    refused = shc.HubRejected("hub rejected: 422", 422)
+    stored = hub_that_stores(c, lambda body, n: calls.append(n) or (refused if any(r["record_id"] == "77" for r in body["records"]) else None))
+    c.error(3)
+    for i in range(250):
+        c.record(i, {})
+    assert sorted(ids(stored), key=int) == [str(i) for i in range(250) if i != 77] and len(calls) < 25
+    assert sum(b.get("errors", 0) for b in stored) == 3
+    assert [f["key"] for b in stored for f in b.get("failures", [])] == ["77"]
+
+
+def test_a_422_for_the_counters_or_another_refusal_never_drops_a_record(monkeypatch):
+    for status, bad_counter in ((422, True), (403, False), (404, False)):
+        c = make_client(monkeypatch, [])
+        stored = hub_that_stores(c, lambda body, n: shc.HubRejected("no", status) if not bad_counter or body.get("errors") else None)
+        c.error()
+        c.record("a", {}), c.record("b", {})
+        with pytest.raises(shc.HubRejected):
+            c.flush()
+        assert [r["record_id"] for r in c.pending] == ["a", "b"] and c.errors == 1 and not stored and not c.failures
+
+
+def test_a_scraper_whose_every_record_is_bad_still_stops(monkeypatch):
+    c = make_client(monkeypatch, [])
+    hub_that_stores(c)
+    with pytest.raises(RuntimeError, match="after 25 others"):
+        for i in range(250):
+            c.record(i, {"v": float("nan")})
+    assert c.rejected == 25
+
+
+def test_a_body_that_cannot_be_encoded_is_not_retried(monkeypatch):
+    monkeypatch.setenv("SCRAPE_HUB_TOKEN", "x")
+    slept = []
+    monkeypatch.setattr(shc.time, "sleep", slept.append)
+    with pytest.raises(shc.requests.exceptions.InvalidJSONError):
+        shc._Auth("http://127.0.0.1:9").call("POST", "/x", {"v": float("nan")})
+    assert slept == []
+
+
+def test_flush_sends_all_failures_that_wait(monkeypatch):
+    c = make_client(monkeypatch, [])
+    stored = hub_that_stores(c)
+    for i in range(1200):
+        c.failure("page", i, "gone")
+    c.flush()
+    assert [len(b["failures"]) for b in stored] == [500, 500, 200]
