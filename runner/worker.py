@@ -58,6 +58,8 @@ except ImportError:  # running from a checkout without `pip install ./sdk`
 
 MIN_LEFT_MINUTES = 10        # do not take new work with less time than this before the deadline
 GRACE_MINUTES = 10           # a child that overruns its own --max-hours by this much is stopped
+LEFTOVER_S = 60              # a process that a finished task left behind can still write this long
+GIT_TIMEOUT_S, SETUP_TIMEOUT_S = 600, 1800
 WAIT_MIN, WAIT_MAX = 30, 120  # back-off when the hub says "wait"
 
 STOP = threading.Event()
@@ -103,16 +105,29 @@ class Ctx:
         env.update(env_extra)
         env["PYTHONUNBUFFERED"] = "1"
         t0 = time.time()
-        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             bufsize=1, errors="replace", start_new_session=True)
+        try:
+            p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 bufsize=1, errors="replace", start_new_session=True)
+        except (OSError, ValueError) as e:       # no such command, a NUL in the env: this task fails, the worker goes on
+            self.log(f"could not start {cmd[0]!r}: {type(e).__name__}: {e}")
+            return 127
         self.child = p
         killer = threading.Timer((minutes + GRACE_MINUTES) * 60, lambda: self._stop_child(p, "ran past its time limit"))
         killer.daemon = True
         killer.start()
-        try:
+
+        def show():
             for line in p.stdout:
                 print(f"{self.prefix()}  | {line.rstrip()}", flush=True)
+        reader = threading.Thread(target=show, daemon=True)
+        reader.start()
+        try:
             rc = p.wait()
+            reader.join(LEFTOVER_S)
+            if reader.is_alive():                # a process it started (a browser) still runs and holds its output open
+                self.log("the task has ended but left a process behind; stopping it")
+                _signal_group(p, signal.SIGKILL)
+                reader.join(5)                   # no longer: a process in a session of its own is not stopped
         finally:
             killer.cancel()
             self.child = None
@@ -240,6 +255,35 @@ def _report_loop(ctx, counter, label, stop):
         _report(ctx, counter, label)
 
 
+def _signal_group(p, sig):
+    """Send sig to p and to what it started (p has a session of its own). No error when they are gone."""
+    try:
+        os.killpg(p.pid, sig)
+    except OSError:
+        pass
+
+
+def _call(argv, timeout, **kw):
+    """Run a git or setup command with its output captured. One that can't start or takes too long is a failed command (its returncode
+    says so, its stderr why), not an exception: that would end the worker."""
+    try:
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True, **kw) as p:
+            try:
+                out, err = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # with what it started: a pip that goes on would disturb the next try
+                _signal_group(p, signal.SIGTERM)         # first: git then removes its lock files; a left one blocks every later fetch
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    pass
+                _signal_group(p, signal.SIGKILL)
+                return subprocess.CompletedProcess(argv, 124, "", f"stopped after {timeout} s")
+            return subprocess.CompletedProcess(argv, p.returncode, out, err)
+    except OSError as e:
+        return subprocess.CompletedProcess(argv, 127, "", f"{type(e).__name__}: {e}")
+
+
 REFETCH_EVERY_S = 300         # runner mode: at most one fetch of the family per this many seconds for a task scrape.json lacks
 _last_refetch = [0.0]
 
@@ -247,38 +291,48 @@ _last_refetch = [0.0]
 def refetch_family(ctx, manifest, task, log):
     """Runner mode: the job checked the family out once, at its start. A task added to the family after that start is missing from
     its scrape.json: fetch the family's main again (at most once per REFETCH_EVERY_S), run scrape.json's setup commands when the
-    commit changed, and return the new manifest (else the one we have). Before this, such items were skipped by every job that
-    started before the push, until those jobs ended (civic-officials audit / bundle, 2026-11-13/14)."""
+    commit changed, and return the new manifest (else the one we have; also when a setup command failed: then the checkout goes back
+    and the next fetch tries again). Before this, such items were skipped by every job that started before the push, until those jobs
+    ended (civic-officials audit / bundle, 2026-11-13/14)."""
     src = Path(ctx.family_dir)
-    if not (src / ".git").exists() or time.time() - _last_refetch[0] < REFETCH_EVERY_S:
+    if not (src / ".git").is_dir() or time.time() - _last_refetch[0] < REFETCH_EVERY_S:
         return manifest
     _last_refetch[0] = time.time()
+    with open(src / ".git" / "refetch.lock", "w") as lock:       # the job's other workers share this checkout and its packages
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _refetch(src, manifest, task, log)
+
+
+def _refetch(src, manifest, task, log):
     old = _git(["rev-parse", "HEAD"], src).stdout.strip()
     r = _git(["fetch", "--depth", "1", "origin", "main"], src)
     if r.returncode:
         log(f"task {task!r} is not in scrape.json and the family could not be fetched again: {r.stderr.strip()[-200:]}")
         return manifest
     new = _git(["rev-parse", "FETCH_HEAD"], src).stdout.strip()
-    if new == old:
-        return manifest
-    r = _git(["reset", "--hard", "-q", "FETCH_HEAD"], src)
-    if r.returncode:
-        log(f"could not move the family checkout to {new[:12]}: {r.stderr.strip()[-200:]}")
-        return manifest
+    if new != old:
+        r = _git(["reset", "--hard", "-q", "FETCH_HEAD"], src)
+        if r.returncode:
+            log(f"could not move the family checkout to {new[:12]}: {r.stderr.strip()[-200:]}")
+            return manifest
     try:
         m = load_manifest(src)
     except (OSError, ValueError) as e:
         log(f"scrape.json at {new[:12]} can't be read ({e}); going back to {old[:12]}")
         _git(["reset", "--hard", "-q", old], src)
         return manifest
+    if new == old:                               # nothing new, or another worker of this job has moved the checkout already
+        return m
     log(f"task {task!r} was not in scrape.json: family moved {old[:12]} -> {new[:12]}; running its setup again")
     env = dict(os.environ)
     env.pop("SCRAPE_HUB_TOKEN", None)                # setup commands never need the hub
     for cmd in m.get("setup") or []:
         if isinstance(cmd, str):
-            r = subprocess.run(["bash", "-c", cmd], cwd=src, env=env, capture_output=True, text=True, timeout=1800)
+            r = _call(["bash", "-c", cmd], SETUP_TIMEOUT_S, cwd=src, env=env)
             if r.returncode:
-                log(f"setup step failed after the fetch ({cmd[:120]}): {(r.stderr or r.stdout).strip()[-300:]}")
+                log(f"setup step failed after the fetch ({cmd[:120]}): {(r.stderr or r.stdout).strip()[-300:]}; going back to {old[:12]}")
+                _git(["reset", "--hard", "-q", old], src)
+                return manifest
     return m
 
 
@@ -288,7 +342,7 @@ FAMILY_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 
 
 def _git(args, cwd=None):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=600)
+    return _call(["git", *args], GIT_TIMEOUT_S, cwd=cwd)
 
 
 def ensure_family(family, families_dir, log):
@@ -307,6 +361,7 @@ def ensure_family(family, families_dir, log):
             r = _git(["clone", "--depth", "1", f"{os.environ.get('SCRAPE_FAMILY_GIT', 'https://github.com/' + ORG)}/{family}", str(src)])
             if r.returncode:
                 log(f"could not clone {ORG}/{family}: {r.stderr.strip()[-300:]}")
+                shutil.rmtree(src, ignore_errors=True)        # git removes it itself, unless it was stopped
                 return None
             stamp.write_text(str(time.time()))
         elif time.time() - float(stamp.read_text() or 0 if stamp.exists() else 0) > FETCH_EVERY_S:
@@ -358,7 +413,7 @@ def _setup(src, venv, manifest, log, family):
             steps.append(["bash", "-c", cmd.replace(" --with-deps", "")])
     try:
         for argv in steps:
-            r = subprocess.run(argv, cwd=src, env=env, capture_output=True, text=True, timeout=1800)
+            r = _call(argv, SETUP_TIMEOUT_S, cwd=src, env=env)
             if r.returncode:
                 log(f"setup of {family} failed at {shlex.join(argv)[:200]}: {(r.stderr or r.stdout).strip()[-400:]}")
                 return False

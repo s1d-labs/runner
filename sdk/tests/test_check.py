@@ -130,6 +130,40 @@ def test_unfinished_items_unstorable_records_and_unstable_ids_fail(tmp_path, sit
     assert {"[run 1] completes every item it claims", "[run 1] every record can be stored", "rerun keeps record ids"} <= failed
 
 
+BACK = 'hub.complete([it["key"]], "pending", error="left for later")'
+DONE = 'hub.complete([it["key"]], "done", fetched=len(rows))'
+
+
+@pytest.mark.parametrize("change,code,level", [
+    ((DONE, f'{DONE} if it["key"] != "p-2" else {BACK}'), 0, "PASS"),                   # one item is given back
+    ((DONE, BACK), 0, "WARN"),                                                          # a capped test run: every item, after work on it
+    (("    t = time.time(); r", f"    {BACK}; continue\n    t = time.time(); r"), 1, "FAIL"),     # nothing was tried
+])
+def test_items_given_back_are_not_left_claimed(tmp_path, site, change, code, level):
+    d = family(tmp_path, site, GOOD.replace(*change))
+    assert check.main(["--dir", str(d), "--items", "2", "--pause", "0", "--timeout", "60"]) == code
+    rows = {r["check"]: r for r in json.loads((d / ".scrape-check/report.json").read_text())}
+    assert rows["[run 1] at least one item done"]["level"] == level
+    assert rows["[run 1] completes every item it claims"]["level"] == rows["[run 1] hub accepted every call"]["level"] == "PASS"
+    assert "given back" in rows["[run 1] completes every item it claims"]["detail"]
+
+
+def test_an_item_claimed_again_and_kept_is_left_claimed(tmp_path, site):
+    d = family(tmp_path, site, GOOD.replace(DONE, f'{BACK} if it["key"] not in globals().setdefault("seen", []) else None; seen.append(it["key"])'))
+    assert check.main(["--dir", str(d), "--items", "2", "--pause", "0", "--no-rerun", "--timeout", "60"]) == 1
+    rows = {r["check"]: r for r in json.loads((d / ".scrape-check/report.json").read_text())}
+    assert "left claimed: ['p-1'" in rows["[run 1] completes every item it claims"]["detail"]
+
+
+def test_an_item_given_back_waits_again_and_the_try_does_not_count():
+    hub = TestHub()
+    hub.handle("POST", "/api/v1/projects/demo-x/queue", {"items": [{"key": "a"}]})
+    run = f"/api/v1/runs/{hub.handle('POST', '/api/v1/runs', {'project': 'demo-x'})['run_id']}"
+    for _ in range(2):
+        assert hub.handle("POST", f"{run}/claim", {"project": "demo-x"})["items"] == [{"key": "a", "payload": {}, "attempts": 1}]
+        hub.handle("POST", f"{run}/complete", {"keys": ["a"], "status": "pending"})
+
+
 def test_bad_manifest_and_pool_entry_fail(tmp_path, site):
     d = family(tmp_path, site)
     (d / "scrape.json").write_text(json.dumps({"family": "demo", "tasks": {"crawl": ["python", "missing.py"]}}))

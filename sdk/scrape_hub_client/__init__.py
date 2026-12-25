@@ -32,6 +32,7 @@ HubClient in a task's --local mode) and `ca_bundle()` (certifi + public intermed
 import hashlib
 import http.cookiejar
 import random
+import re
 import os
 import threading
 import time
@@ -39,7 +40,7 @@ from collections import Counter, deque
 
 import requests
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 __all__ = ["HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
@@ -199,6 +200,18 @@ def _wire_size(rec):
     return len(text)
 
 
+def _failure_id(kind, key):
+    """kind and key in a form the hub takes (kind: a-z 0-9 _ -, at most 32 characters; key: 1-300). One it refuses would block every
+    later batch of the run. A good kind or key is not changed."""
+    kind = re.sub(r"[^a-z0-9_-]+", "-", str(kind).lower()).lstrip("_-")[:32]
+    return {"kind": kind or "other", "key": _text(key)[:300] or "(empty key)"}
+
+
+def _text(x):
+    """x as text the hub can store: half of a surrogate pair cannot be sent, and a NUL cannot be in the database."""
+    return str(x).encode("utf-8", "replace").decode().replace("\0", "")
+
+
 def _storage_session():
     """The Session for uploads: apart from the one for the hub, so the hub's token never goes to storage. Threads share its open connections."""
     s = requests.Session()
@@ -268,14 +281,20 @@ class HubClient(_Auth):
 
     def failure(self, kind, key, reason="", **detail):
         """Record something that could not be fetched, e.g. hub.failure("document", "2018_X_1/report.pdf", "site refused", org_name="..").
-        One row per (kind, key); reporting it again updates the row and counts another attempt."""
+        One row per (kind, key); reporting it again updates the row and counts another attempt. kind: a-z 0-9 _ -, at most 32 characters
+        (others are replaced); a detail that is not JSON (NaN, a datetime) is sent as text."""
+        for k, v in detail.items():
+            try:
+                _wire_size(v)
+            except (ValueError, TypeError, RecursionError):
+                detail[k] = _text(v)
         with self.lock:
-            self.failures.append({"kind": kind, "key": str(key)[:300], "reason": str(reason)[:500], "detail": detail})
+            self.failures.append({**_failure_id(kind, key), "reason": _text(reason)[:500], "detail": detail})
 
     def clear_failure(self, kind, key):
         """The thing that failed before has now succeeded: remove it from the failures list."""
         with self.lock:
-            self.cleared.append({"kind": kind, "key": str(key)[:300]})
+            self.cleared.append(_failure_id(kind, key))
 
     def _reject(self, rec, why):
         """Report a record the hub can never store, instead of sending it again and again."""
@@ -283,7 +302,7 @@ class HubClient(_Auth):
             if self.rejected >= min(self.MAX_REJECTED, self._stored):
                 raise RuntimeError(f"record {rec['record_id']!a} cannot be stored ({why!a}); this run stored {self._stored} records and left out {self.rejected}")
             self.rejected += 1
-        rid, why = (str(x).encode("utf-8", "replace").decode() for x in (rec["record_id"], why))
+        rid, why = _text(rec["record_id"]), _text(why)
         print(f"[hub] record {rid[:200]} not stored: {why[:300]}", flush=True)
         self.failure("record", rid or "(empty id)", why)
         self.metric("record_rejected")

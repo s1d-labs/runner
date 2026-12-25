@@ -289,14 +289,16 @@ class TestHub:
             return {"items": items, "settings": s, "queue": counts}
         if what == "complete":
             st = doc.get("status", "done")
-            if st not in ("done", "failed"):
-                raise Reject(422, f"status must be done or failed, got {st!r}")
+            if st not in ("done", "failed", "pending"):
+                raise Reject(422, f"status must be done, failed or pending, got {st!r}")
             qd = self.state["queue"].get(proj, {})
             for k in doc.get("keys", []):
                 it = qd.get(k)
                 if not it or it.get("claimed_by") != run["id"] or it["status"] != "claimed":
                     raise Reject(409, f"item {k!r} is not claimed by this run")
                 it["status"], it["error"] = st, str(doc.get("error", ""))[:500]
+                if st == "pending":                  # given back: the try does not count
+                    it["attempts"] = max(0, it["attempts"] - 1)
                 if doc.get("fetched") is not None:
                     it["fetched"] = int(doc["fetched"])
             self._event("complete", {"keys": doc.get("keys", []), "status": st, "fetched": doc.get("fetched")})
