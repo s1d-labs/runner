@@ -47,7 +47,7 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
-## 0.11.0 (2026-12-25)
+## 0.15.0 (not released)
 
 Existing task scripts run unchanged. `scrape-check` is about 30 s faster for a script that sleeps 30 s while paused, and about 55 s
 faster when the script uses `hub.wait_while_paused()`.
@@ -61,6 +61,48 @@ faster when the script uses `hub.wait_while_paused()`.
   process exit before that batch arrived, and its records were lost.
 - When sending a batch fails, the heartbeat is still sent (one try). When the heartbeat thread has just sent a batch, it leaves out the
   heartbeat call, because the hub treats a batch as one. The address check every 5 minutes is always sent.
+- `hub.flush()` returns True when it sent something and False when nothing waited. Before, it returned None.
+
+## 0.14.0 (not released)
+
+Fewer, larger calls to the hub, and one bad record does not stop a run. No name changed.
+
+- `record()` sends when 250 records or about 1 MB wait (before: 25 records). `flush()` sends what waits in calls of at most that size.
+  `complete()`, `close()` and the 30 s heartbeat send what is left, as before. A family can go back with `HubClient.FLUSH_RECORDS = 25`.
+- When one call of a `flush()` fails, only the records that are not stored yet wait for the next flush. The counters and failures go
+  with the first call and are never counted twice.
+- The records of a call are sorted by id, so two runs that write the same ids do not block each other. A repeated id keeps its last value.
+- A record that cannot be stored (NaN, a datetime, half of a surrogate pair, or one the hub answers 422 for) is left out and reported:
+  a line in the log, `hub.failure("record", <id>, <reason>)` and the metric `record_rejected`. Before, it stopped the run.
+  **An item can now be "done" with a reported record missing.** The flush still raises when a run has more than 25 such records
+  (`HubClient.MAX_REJECTED`) or more of them than records it stored; the good records are stored first.
+- A flush with more than 500 failures or 2,000 cleared failures sends all of them; before, `close()` could leave some behind.
+- `scrape-check` fails when a task's record was left out this way.
+
+## 0.13.0 (not released)
+
+- A call that the hub answers with 400, 409, 413 or 507 (bucket full) raises at once. Before, it was sent 4 times and raised after 15 s.
+- A body that cannot be encoded (NaN) raises `requests.exceptions.InvalidJSONError` at once, not after 15 s.
+- 429, other 5xx and network errors are still tried 4 times with waits of 1, 2 and 4 s. The wait of 8 s after the last try is gone.
+- New `HubError`, a `RuntimeError` with `.status` (the HTTP code) and `.reason` (the start of the hub's answer). The text is
+  `hub <path>: <code>` as before. `HubRejected` (401, 403, 404, 422) is a subclass of it. A 507 is a `HubError`, not a `HubRejected`.
+- Test `getattr(e, "status", None)`, not the text and not `type(e) is RuntimeError`: that check no longer matches.
+- A scraper that catches the 507 of `upload_many()` and goes on to the next page no longer waits 15 s each time. It must stop itself, or
+  it fails its items, and asks the site for pages that cannot be stored, faster than before.
+
+## 0.12.0 (not released)
+
+`upload_many()` keeps its connections to storage open and sends the files of one call in parallel. Same arguments, same results in the
+same order.
+
+- Before, every file opened a new TLS connection. Now all threads of a client share the open ones, also between calls.
+- In a call with several files, up to 3 helper threads (`HubClient.UPLOAD_HELPERS`, counted per client) work next to the calling thread.
+  A call with one file starts no thread. The files of one call have no fixed order; the same path given twice stays in order. A file over
+  8 MB goes alone, after the others.
+- After a 429, 500 or 503, calls with several files wait and go on with half the helpers. Each 100 good uploads bring one back.
+- When a file fails for good, the files not started yet are not sent; those under way are finished first, then the error is raised.
+- A 403 on a link older than 10 minutes gets a new link. A broken connection is retried at once the first time.
+- Code that replaced `requests.put` in a test to catch these uploads must replace `hub._storage.put` now.
 
 ## 0.10.0 (2026-11-12)
 

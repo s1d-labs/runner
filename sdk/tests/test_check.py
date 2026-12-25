@@ -120,13 +120,13 @@ def test_ignoring_pause_and_metrics_fails(tmp_path, site):
     assert "[run 1] waits while the hub says paused" in failed and "[run 1] claims the queue items" in failed
 
 
-def test_unfinished_items_and_unstable_ids_fail(tmp_path, site):
+def test_unfinished_items_unstorable_records_and_unstable_ids_fail(tmp_path, site):
     bad = GOOD.replace("hub.record(rid,", "import uuid; hub.record(uuid.uuid4().hex,").replace(
-        'hub.complete([it["key"]], "done", fetched=len(rows))', "hub.flush()")
+        'hub.complete([it["key"]], "done", fetched=len(rows))', "hub.flush()").replace('{"title": title}', '{"title": float("nan") if rid == "a1" else title}')
     d = family(tmp_path, site, bad)
     assert check.main(["--dir", str(d), "--items", "2", "--pause", "0", "--timeout", "60"]) == 1
     failed = {r["check"] for r in json.loads((d / ".scrape-check/report.json").read_text()) if r["level"] == "FAIL"}
-    assert {"[run 1] completes every item it claims", "rerun keeps record ids"} <= failed
+    assert {"[run 1] completes every item it claims", "[run 1] every record can be stored", "rerun keeps record ids"} <= failed
 
 
 def test_bad_manifest_and_pool_entry_fail(tmp_path, site):

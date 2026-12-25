@@ -27,7 +27,7 @@ from test_check import family, site  # noqa: E402,F401  (fixture)
 def test_version_and_exports():
     text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
     assert shc.__version__ == re.search(r'^version = "(.+)"$', text, re.M).group(1)
-    for name in ("HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool",
+    for name in ("HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool",
                  "set_probes", "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"):
         assert name in shc.__all__ and hasattr(shc, name), name
 

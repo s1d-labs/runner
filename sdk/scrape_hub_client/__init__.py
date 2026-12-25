@@ -30,28 +30,34 @@ Helpers for task scripts (0.10.0): `stop_flag()` (an Event set on SIGINT/SIGTERM
 HubClient in a task's --local mode) and `ca_bundle()` (certifi + public intermediate certificates that some sites do not send).
 """
 import hashlib
+import http.cookiejar
 import random
 import os
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 
 import requests
 
-__version__ = "0.11.0"
-__all__ = ["HubClient", "PoolClient", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
+__version__ = "0.15.0"
+__all__ = ["HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
 HUB_URL = os.environ.get("SCRAPE_HUB_URL", "https://scrape.s1d.me").rstrip("/")
 AUDIENCE = os.environ.get("SCRAPE_HUB_AUDIENCE", HUB_URL)
 
 
-class HubRejected(RuntimeError):
-    """The hub refused the call (401, 403, 404 or 422): retrying will not help. `status` is the HTTP code."""
+class HubError(RuntimeError):
+    """The hub answered with an error. `status` is the HTTP code, for example 507 when the project's bucket is full; `reason` is the start
+    of the hub's answer. The reason is not in the text of a HubError: job logs can be public, and a proxy's 502 page is only noise there."""
 
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, reason=""):
         super().__init__(message)
-        self.status = status
+        self.status, self.reason = status, reason
+
+
+class HubRejected(HubError):
+    """The hub refused the call (401, 403, 404 or 422): retrying will not help."""
 
 
 DEFAULT_SETTINGS = {"threads": 4, "delay_ms": 0, "paused": False, "auto_backoff": True, "throttled": False, "reason": ""}
@@ -111,11 +117,16 @@ class _Auth:
                         self.settings = out["settings"]   # speed knobs set on the dashboard; read via hub.settings
                     return out
                 if r.status_code in (401, 403, 404, 422):
-                    raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code)
-                last = RuntimeError(f"hub {path}: {r.status_code}")
+                    raise HubRejected(f"hub rejected {path}: {r.status_code} {r.text[:200]}", r.status_code, r.text[:200])
+                last = HubError(f"hub {path}: {r.status_code}", r.status_code, r.text[:200])
+                if r.status_code in (400, 409, 413, 507):   # as final as the four above, but not a HubRejected: a full bucket (507)
+                    raise last                              # must not look like one bad item to callers that catch HubRejected
             except requests.RequestException as e:
+                if isinstance(e, requests.exceptions.InvalidJSONError) and not isinstance(e, requests.exceptions.JSONDecodeError):
+                    raise                                   # our body can't be encoded (NaN); a garbled answer is still retried
                 last = e
-            time.sleep(2 ** i)
+            if i < retries - 1:
+                time.sleep(2 ** i)
         raise last
 
 
@@ -178,7 +189,33 @@ def replace_queue(project, remove, add, hub_url=None):
     return _Auth(hub_url).call("POST", f"/api/v1/projects/{project}/queue/replace", {"remove": list(remove), "add": list(add)})
 
 
+def _wire_size(rec):
+    """Bytes this record takes in a batch. ValueError, TypeError or RecursionError: the hub cannot store it (NaN, a datetime, half of a
+    surrogate pair)."""
+    js = requests.compat.json              # the encoder requests uses for the call itself
+    text = js.dumps(rec, allow_nan=False)
+    if "\\ud" in text:                     # maybe a surrogate; pairs are fine (loads joins them), a lone one fails here
+        js.dumps(js.loads(text), ensure_ascii=False).encode()
+    return len(text)
+
+
+def _storage_session():
+    """The Session for uploads: apart from the one for the hub, so the hub's token never goes to storage. Threads share its open connections."""
+    s = requests.Session()
+    s.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=64))
+    s.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=()))       # keep none: a cookie jar is not safe between threads
+    return s
+
+
 class HubClient(_Auth):
+    # record() sends once this many records or bytes wait, and no call carries more (one larger record goes alone). A call costs almost
+    # the same with 0 or 25 records, so small batches mostly wait for the round trip. A family can set HubClient.FLUSH_RECORDS = 25.
+    FLUSH_RECORDS, FLUSH_BYTES = 250, 1_000_000
+    # Records one run may leave out as unusable: at most this many, and never more than it has stored. One more raises, as then the
+    # scraper is wrong, not a record.
+    MAX_REJECTED = 25
+    rejected = _stored = _pending_bytes = 0
+
     def __init__(self, project, job_index=0, total_jobs=1, hub_url=None, note=""):
         super().__init__(hub_url)
         self.project, self.job_index, self.total_jobs = project, job_index, total_jobs
@@ -187,6 +224,7 @@ class HubClient(_Auth):
         self.errors = self.blocked = 0
         self.metrics = Counter()
         self.failures, self.cleared = [], []
+        self._storage = _storage_session()
         self.run_id = self.call("POST", "/api/v1/runs", {
             "project": project, "job_index": job_index, "total_jobs": total_jobs,
             "egress_ip": self._egress_ip(), "note": note})["run_id"]
@@ -203,9 +241,15 @@ class HubClient(_Auth):
 
     # -- reporting ----------------------------------------------------------
     def record(self, record_id, data):
+        rec = {"record_id": str(record_id), "data": data}
+        try:
+            size = _wire_size(rec)
+        except (ValueError, TypeError, RecursionError):
+            size = 0                       # flush() reports it
         with self.lock:
-            self.pending.append({"record_id": str(record_id), "data": data})
-            full = len(self.pending) >= 25
+            self.pending.append(rec)
+            self._pending_bytes += size
+            full = len(self.pending) >= self.FLUSH_RECORDS or self._pending_bytes >= self.FLUSH_BYTES
         if full:
             self.flush()
 
@@ -233,6 +277,34 @@ class HubClient(_Auth):
         with self.lock:
             self.cleared.append({"kind": kind, "key": str(key)[:300]})
 
+    def _reject(self, rec, why):
+        """Report a record the hub can never store, instead of sending it again and again."""
+        with self.lock:
+            if self.rejected >= min(self.MAX_REJECTED, self._stored):
+                raise RuntimeError(f"record {rec['record_id']!a} cannot be stored ({why!a}); this run stored {self._stored} records and left out {self.rejected}")
+            self.rejected += 1
+        rid, why = (str(x).encode("utf-8", "replace").decode() for x in (rec["record_id"], why))
+        print(f"[hub] record {rid[:200]} not stored: {why[:300]}", flush=True)
+        self.failure("record", rid or "(empty id)", why)
+        self.metric("record_rejected")
+
+    def _parts(self, recs):
+        """(parts, bad): recs in lists of at most FLUSH_RECORDS and about FLUSH_BYTES, in order, and [(record, reason)] for those that
+        cannot be encoded."""
+        parts, bad, size = [[]], [], 0
+        for rec in recs:
+            try:
+                n = _wire_size(rec)
+            except (ValueError, TypeError, RecursionError) as e:
+                bad.append((rec, f"{type(e).__name__}: {e}"))
+                continue
+            if parts[-1] and (len(parts[-1]) >= self.FLUSH_RECORDS or size + n > self.FLUSH_BYTES):
+                parts.append([])
+                size = 0
+            parts[-1].append(rec)
+            size += n
+        return parts, bad
+
     def flush(self, note=None):
         """Send what has been collected since the last call. True if there was something to send."""
         with self.lock:
@@ -240,24 +312,51 @@ class HubClient(_Auth):
             fails, clr = self.failures[:500], self.cleared[:2000]
             self.failures, self.cleared = self.failures[500:], self.cleared[2000:]
             self.pending, self.errors, self.blocked, self.metrics = [], 0, 0, Counter()
+            self._pending_bytes, rejected = 0, self.rejected
+            more = bool(self.failures or self.cleared)
         if not (recs or err or blk or met or note or fails or clr):
             return False
-        t0 = time.time()
+        counts = {"errors": err, "blocked": blk, "note": note, "metrics": met, "failures": fails, "clear": clr}
+        parts, bad = [recs], []            # what is not stored yet, and what never can be
         try:
-            self.call("POST", f"/api/v1/runs/{self.run_id}/batches",
-                      {"records": recs, "errors": err, "blocked": blk, "note": note, "metrics": met,
-                       "failures": fails, "clear": clr, "latency_ms": getattr(self, "_last_ms", 0)})
-            self._last_ms = int((time.time() - t0) * 1000)   # reported with the next batch
-            return True
+            parts, bad = self._parts(recs)
+            while parts:
+                part, t0 = parts[0], time.time()
+                try:
+                    # sorted: two runs that write the same ids then lock them in the same order (a repeated id keeps its last value)
+                    self.call("POST", f"/api/v1/runs/{self.run_id}/batches",
+                              {"records": sorted(part, key=lambda r: str(r["record_id"])), **(counts or {}), "latency_ms": getattr(self, "_last_ms", 0)})
+                except HubRejected as e:
+                    if e.status != 422 or not part:
+                        raise
+                    if counts:
+                        parts.insert(0, [])                                  # the counters alone: if those are refused, no record is to blame
+                    elif len(part) > 1:
+                        parts[:1] = [part[:len(part) // 2], part[len(part) // 2:]]
+                    else:
+                        bad.append((parts.pop(0)[0], str(e)))
+                    continue
+                self._last_ms = int((time.time() - t0) * 1000)   # reported with the next batch
+                parts.pop(0)
+                counts = None                                    # they travel once, with the first call
+                with self.lock:
+                    self._stored += len(part)
+            while bad:                                           # last, so that the good records are stored even if this raises
+                self._reject(*bad[0])
+                bad.pop(0)
         except Exception:
             with self.lock:  # keep the data for the next flush
-                self.pending = recs + self.pending
-                self.errors += err
-                self.blocked += blk
-                self.metrics.update(met)
-                self.failures = fails + self.failures
-                self.cleared = clr + self.cleared
+                self.pending = [r for p in parts for r in p] + [r for r, _ in bad] + self.pending
+                if counts:
+                    self.errors += err
+                    self.blocked += blk
+                    self.metrics.update(met)
+                    self.failures = fails + self.failures
+                    self.cleared = clr + self.cleared
             raise
+        if more or self.rejected > rejected:                     # failures left over, or just reported here: send them now, not after complete()
+            self.flush()
+        return True
 
     def _heartbeat_loop(self):
         every, beats = _heartbeat_s(), 0
@@ -272,7 +371,7 @@ class HubClient(_Auth):
                     sent = self.flush()
                 except Exception as e:
                     print(f"[hub] sending a batch failed, will retry: {e}", flush=True)
-                    retries = 1              # the batch was tried 4 times: when the hub is down, don't do that twice per beat
+                    retries = 1              # the batch was tried up to 4 times: when the hub is down, don't do that twice per beat
             # Re-check our own address every ~5 minutes so the hub notices if it changes mid-run.
             check_ip = beats % ip_beats == 0
             if self._stop.is_set() or (sent and not check_ip):      # to the hub, the batch just sent was also a heartbeat
@@ -346,7 +445,10 @@ class HubClient(_Auth):
 
     # Upload links: worker threads ask at almost the same moment, so requests arriving within LINK_WAIT seconds of each other are sent to
     # the hub as one call (up to LINK_MAX files). At thousands of records a minute this cuts the hub's request load several times over.
-    LINK_WAIT, LINK_MAX = 0.2, 250
+    # A thread that is the only one to ask does not wait: nobody can join it. The hub refuses a call with more than LINK_LIMIT files.
+    LINK_WAIT, LINK_MAX, LINK_LIMIT = 0.2, 250, 300
+    LINK_ALONE = 30                        # seconds without a second thread before a thread counts as the only one
+    _link_thread, _link_shared = None, 0.0     # the thread that asked last, and when two different threads last asked in turn
 
     def _links(self, files):
         if not hasattr(self, "_link_q"):
@@ -355,6 +457,11 @@ class HubClient(_Auth):
                     import queue
                     self._link_q = queue.Queue()
                     threading.Thread(target=self._link_loop, daemon=True).start()
+        me = threading.get_ident()
+        with self.lock:
+            if self._link_thread not in (None, me):
+                self._link_shared = time.time()
+            self._link_thread = me
         done, box = threading.Event(), {}
         self._link_q.put((files, done, box))
         done.wait()
@@ -364,17 +471,22 @@ class HubClient(_Auth):
 
     def _link_loop(self):
         import queue
+        held = None                        # a request that did not fit in the last call
         while True:
-            batch = [self._link_q.get()]
-            deadline = time.time() + self.LINK_WAIT
-            while sum(len(f) for f, _, _ in batch) < self.LINK_MAX:
-                left = deadline - time.time()
-                if left <= 0:
-                    break
+            batch, held = [held or self._link_q.get()], None
+            n = len(batch[0][0])
+            alone = time.time() - self._link_shared > self.LINK_ALONE
+            deadline = time.time() + (0 if alone else self.LINK_WAIT)
+            while n < self.LINK_MAX:
                 try:
-                    batch.append(self._link_q.get(timeout=left))
+                    more = self._link_q.get(timeout=max(0, deadline - time.time()))     # after the deadline: only what already waits
                 except queue.Empty:
                     break
+                if n + len(more[0]) > self.LINK_LIMIT:
+                    held = more
+                    break
+                batch.append(more)
+                n += len(more[0])
             try:
                 links = self.call("POST", f"/api/v1/runs/{self.run_id}/upload-urls", {"files": [x for f, _, _ in batch for x in f]})["urls"]
                 i = 0
@@ -387,38 +499,126 @@ class HubClient(_Auth):
                     box["error"] = e
                     done.set()
 
+    # Uploads: the calling thread sends its own files; in a call with several files, up to UPLOAD_HELPERS more threads help. The helpers
+    # are counted per client, not per call. After a "slow down" from storage there are half as many; each 100 good uploads add one back.
+    UPLOAD_HELPERS = 3
+    UPLOAD_BIG = 8_000_000                 # a larger file goes alone, after the others of its call
+    LINK_OLD = 600                         # seconds; a link works for 900
+    _up_busy, _up_cut, _up_ok, _up_hold = 0, 0, 0, 0.0     # helpers now, helpers taken away, uploads since then, no new file before this time
+
     def upload_many(self, files, attempts=8):
         """Store files in the hub's object storage. files: [(path, bytes, content_type)]; path is relative to this project.
 
-        One call to the hub gets a one-time upload link per file; the bytes then go straight to storage (the hub never sees them).
-        Each upload is checked against the storage's checksum of what it received. Returns [{path, key, bytes, md5, sha256}].
-        Raises if a file still fails after `attempts` tries.
+        One call to the hub gets a one-time upload link per file; the bytes then go straight to storage (the hub never sees them), a few
+        files at a time and in no fixed order. Each upload is checked against the storage's checksum of what it received.
+        Returns [{path, key, bytes, md5, sha256}] in the order of `files`.
+        Raises if a file still fails after `attempts` tries; files not started by then are not sent.
         """
+        asked = time.time()
         links = self._links([{"path": p, "content_type": ct} for p, _, ct in files])
-        out = []
-        for (path, data, ctype), link in zip(files, links):
-            md5 = hashlib.md5(data).hexdigest()
-            last = None
-            for i in range(attempts):
-                try:
-                    r = requests.put(link["url"], data=data, headers=link["headers"], timeout=180)
-                    etag = r.headers.get("ETag", "").strip('"')
-                    if r.status_code in (200, 201) and (not etag or etag == md5):
-                        break
-                    last = RuntimeError(f"upload of {path}: HTTP {r.status_code}, etag {etag or '-'} vs md5 {md5}")
-                    if r.status_code in (429, 500, 503):        # storage says slow down (B2: 503 SlowDown): wait it out, never give up quickly
-                        self.metric("upload_slowdown")
-                except requests.RequestException as e:
-                    last = e
-                if i < attempts - 1:
-                    time.sleep(min(60.0, 2 ** i) * random.uniform(0.5, 1.5))     # 1, 2, 4 ... 60 s with jitter: about 3 minutes in all
-            else:
-                self.metric("upload_failed")
-                raise last
-            self.metric("uploaded_files")
-            self.metric("uploaded_bytes", len(data))
-            out.append({"path": path, "key": link["key"], "bytes": len(data), "md5": md5, "sha256": hashlib.sha256(data).hexdigest()})
+        same = {}
+        for i, (path, _, _) in enumerate(files):
+            same.setdefault(path, []).append(i)        # a path given twice stays in one thread, in order: the last one wins
+
+        def big(group):
+            return max(len(files[i][1]) for i in group) > self.UPLOAD_BIG
+        todo, out, errors, helpers = deque(sorted(same.values(), key=big)), [None] * len(files), [], []
+
+        def take(helper):
+            with self.lock:
+                if errors or not todo or (helper and (big(todo[0]) or self._up_busy > self.UPLOAD_HELPERS - self._up_cut)):
+                    return None
+                return todo.popleft()
+
+        def send(group):
+            if len(same) > 1:
+                time.sleep(max(0.0, self._up_hold - time.time()))
+            if errors:                                 # another file failed during the wait
+                return
+            for i in group:
+                out[i] = self._put(*files[i], links[i], asked, attempts)
+
+        def help_out():
+            try:
+                while group := take(helper=True):
+                    send(group)
+            except Exception as e:
+                errors.append(e)
+            finally:
+                with self.lock:
+                    self._up_busy -= 1
+
+        try:
+            while group := take(helper=False):
+                if big(group):
+                    for t in helpers:
+                        t.join()
+                else:
+                    with self.lock:
+                        more = max(0, min(len(todo), self.UPLOAD_HELPERS - self._up_cut - self._up_busy))
+                        self._up_busy += more
+                    for _ in range(more):
+                        t = threading.Thread(target=help_out, daemon=True)
+                        try:
+                            t.start()
+                            helpers.append(t)
+                        except RuntimeError:           # the system gives no more threads: go on with those we have
+                            with self.lock:
+                                self._up_busy -= 1
+                send(group)
+        except BaseException as e:
+            errors.append(e)                           # the helpers start no new file
+            if not isinstance(e, Exception):
+                raise                                  # Ctrl-C or exit: do not wait for them
+        for t in helpers:
+            t.join()
+        if errors:
+            raise errors[0]
         return out
+
+    def _put(self, path, data, ctype, link, asked, attempts):
+        """Upload one file, with retries. `asked`: when its link was requested."""
+        md5 = hashlib.md5(data).hexdigest()
+        last = None
+        for i in range(attempts):
+            wait = min(60.0, 2 ** i) * random.uniform(0.5, 1.5)              # 1, 2, 4 ... 60 s with jitter: about 3 minutes in all
+            try:
+                r = self._storage.put(link["url"], data=data, headers=link["headers"], timeout=180)
+                etag = r.headers.get("ETag", "").strip('"')
+                if r.status_code in (200, 201) and (not etag or etag == md5):
+                    break
+                last = RuntimeError(f"upload of {path}: HTTP {r.status_code}, etag {etag or '-'} vs md5 {md5}")
+                if r.status_code in (429, 500, 503):        # storage says slow down (B2: 503 SlowDown): wait it out, never give up quickly
+                    self._slow_down(wait)
+                elif r.status_code == 403 and time.time() - asked > self.LINK_OLD:      # the link ran out while the file waited
+                    now = time.time()
+                    link = self._links([{"path": path, "content_type": ctype}])[0]
+                    asked, wait = now, 0
+            except requests.RequestException as e:
+                last = e
+                if i == 0 and isinstance(e, requests.ConnectionError):
+                    wait = 0                                # storage had closed the kept connection: open a new one at once
+            if i < attempts - 1:
+                time.sleep(wait)
+        else:
+            self.metric("upload_failed")
+            raise last
+        with self.lock:
+            self.metrics["uploaded_files"] += 1
+            self.metrics["uploaded_bytes"] += len(data)
+            self._up_ok += 1
+            if self._up_ok >= 100:
+                self._up_cut, self._up_ok = max(0, self._up_cut - 1), 0
+        return {"path": path, "key": link["key"], "bytes": len(data), "md5": md5, "sha256": hashlib.sha256(data).hexdigest()}
+
+    def _slow_down(self, wait):
+        """Storage is busy: calls with several files start no new file for `wait` seconds, then go on with half the helpers."""
+        self.metric("upload_slowdown")
+        with self.lock:
+            now = time.time()
+            if now >= self._up_hold:                        # answers that come during the wait are the same slowdown
+                self._up_cut = self.UPLOAD_HELPERS - (self.UPLOAD_HELPERS - self._up_cut) // 2
+            self._up_ok, self._up_hold = 0, max(self._up_hold, now + wait)
 
     def note(self, text):
         self.call("POST", f"/api/v1/runs/{self.run_id}/heartbeat", {"note": text[:200]})
@@ -452,7 +652,8 @@ class PoolClient(_Auth):
     def assign(self, family, job_index=0, total_jobs=1, worker="", retries=4):
         """The next assignment as a dict ({"family", "project", "task", "target", "env", "args", "max_minutes"}), or None when the
         hub has nothing for this worker; then `self.reason` is the hub's reason ("wait" = ask again later, "done" = stop).
-        Raises HubRejected when the hub refuses this caller, or the last error after `retries` failed attempts."""
+        Raises HubRejected when the hub refuses this caller, else the last error: after `retries` failed
+        attempts, or at once when it is final (400, 409, 413, 507)."""
         out = self.call("POST", "/api/v1/pool/assign", {"family": family, "job_index": int(job_index),
                                                         "total_jobs": int(total_jobs), "worker": str(worker)[:200]}, retries=retries)
         self.last = out if isinstance(out, dict) else {}
