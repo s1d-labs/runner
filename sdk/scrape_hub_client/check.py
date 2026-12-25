@@ -11,9 +11,10 @@ project, with the hub reporting "paused" for the first seconds. Then it reruns t
 twice), so the check also shows the scraper works against the live site. Results: one line per check (PASS / WARN / FAIL),
 exit code 1 if anything failed; details in .scrape-check/ (report.json, records.jsonl, uploads/, task logs).
 
-In GitHub Actions the site is asked first (the project's health check url, 2 tries). No answer, and the project is set up for proxy / geo
-"IN" (set_pool): SKIP, a warning on the run, exit code 0 - the runner can't reach the site, so nothing was verified. No
-connection for a project without proxy / geo: FAIL at once, because the pool runs it from the same runners. --require-site: never ask.
+In GitHub Actions the site is asked first, twice (the project's health check url, if it is on the target host). No answer, and the
+project is set up for proxy / geo "IN" (set_pool): SKIP, a warning on the run, exit code 0 - the runner can't reach the site, so
+nothing was verified. No connection for a project without proxy / geo: FAIL at once, because the pool runs it from the same runners.
+--require-site: never ask.
 """
 import argparse
 import json
@@ -33,6 +34,8 @@ from .testhub import FAMILY_RE, TestHub
 
 TASK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 SITE_TIMEOUT = (10, 20)          # seconds to connect, seconds to answer (one try)
+PROXY_VARS = ("https_proxy", "http_proxy", "all_proxy", "scrape_proxy")
+SITE_WAIT = 5                    # seconds before the second try (a refused connection fails in no time)
 
 
 class Report:
@@ -146,10 +149,12 @@ def check_entries(m, hub, family, rep):
 
 
 def ask_site(urls):
-    """Ask the urls in turn until one answers: ("http", status), ("unclear", why) for a wrong host name or a TLS error (the task shows
-    what is wrong), ("silent", why) when a connection opened but no answer came, ("unreachable", why) when no connection opened."""
+    """Ask the urls in turn, twice, until one answers: ("http", status), ("unclear", why) for a wrong host name or a TLS error (the
+    task shows what is wrong), ("silent", why) when a connection opened but no answer came, ("unreachable", why) when none opened."""
     kind, why = "unreachable", ""
-    for url in urls:
+    for n, url in enumerate([*urls, *urls]):
+        if n == len(urls):
+            time.sleep(SITE_WAIT)
         try:
             socket.getaddrinfo(urlsplit(url).hostname, None)
             with requests.get(url, timeout=SITE_TIMEOUT, allow_redirects=False, stream=True,
@@ -172,13 +177,15 @@ def site_answers(rep, hub, family, project, extra):
     s = hub.state["projects"][project]["settings"]
     target = s.get("target")
     env = {**os.environ, **(s.get("env") or {}), **extra}
-    if not target or target == "manual" or any(v and k.lower() in ("https_proxy", "http_proxy", "all_proxy") for k, v in env.items()):
+    if not target or target == "manual" or any(v and k.lower() in PROXY_VARS for k, v in env.items()):
         return True                                              # no site to ask, or the task has its own way to it: just run it
     elsewhere = s.get("proxy") or s.get("geo")                   # the pool doesn't run it from a plain GitHub runner
     url = next((t["url"] for t in hub.state["probes"].get(family, []) if t["name"] == s.get("probe")), None)
+    if url and urlsplit(url).hostname != target.lower().split(":")[0]:
+        url = None                                               # the health check asks another host than the task does: it proves nothing
     if not url and not elsewhere:
         return True                                              # target can be only a label or a bare domain: no ground for a FAIL
-    kind, why = ask_site([url] * 2 if url else [f"https://{target}/", f"http://{target}/"] * 2)
+    kind, why = ask_site([url] if url else [f"https://{target}/", f"http://{target}/"])
     if kind == "http" and not (elsewhere and url and why in (401, 403)):
         return True
     if kind == "unclear" or (kind == "silent" and not elsewhere):

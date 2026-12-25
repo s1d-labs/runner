@@ -190,6 +190,7 @@ def status_site():
 def run_check(tmp_path, monkeypatch, site, *args, proxy="", probe=True, actions=True):
     """scrape-check on the demo family: (exit code, did the task run, {level of the site row}); items always point at `site`."""
     monkeypatch.setattr(check, "SITE_TIMEOUT", (0.5, 0.5))
+    monkeypatch.setattr(check, "SITE_WAIT", 0)
     monkeypatch.setenv("GITHUB_ACTIONS", "true") if actions else monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     d = family(tmp_path, site)
     f = d / "setup_family.py"
@@ -222,6 +223,32 @@ def test_plain_project_runs_the_task_when_the_site_is_slow_or_has_no_health_chec
 @pytest.mark.parametrize("args,actions", [(["--require-site"], True), ([], False)])
 def test_no_skip_when_strict_or_outside_actions(tmp_path, monkeypatch, dead_site, args, actions):
     assert run_check(tmp_path, monkeypatch, dead_site("closed"), *args, proxy="IN", actions=actions) == (1, True, set())
+
+
+@pytest.mark.parametrize("proxy", ["", "IN"])
+def test_a_health_check_on_another_host_decides_nothing(tmp_path, monkeypatch, dead_site, site, proxy):
+    """The health check url is dead, the host the task works on answers: the task runs and passes."""
+    dead = dead_site("closed").replace("127.0.0.1", "localhost")
+    real = check.run_setup
+
+    def setup(d, *a):
+        f = d / "setup_family.py"
+        f.write_text(f.read_text().replace(f'"url": "{site}/", "expect"', f'"url": "{dead}/", "expect"'))
+        assert dead in f.read_text()
+        return real(d, *a)
+
+    monkeypatch.setattr(check, "run_setup", setup)
+    assert run_check(tmp_path, monkeypatch, site, proxy=proxy) == (0, True, set())
+
+
+def test_a_second_try_counts(monkeypatch, status_site, dead_site):
+    """A site that comes back between the two tries is a site that answers."""
+    urls = [dead_site("closed")]
+    monkeypatch.setattr(check, "SITE_WAIT", 7)
+    real, slept = check.requests.get, []
+    monkeypatch.setattr(check.time, "sleep", slept.append)
+    monkeypatch.setattr(check.requests, "get", lambda url, **k: real(status_site(200) if slept else url, **k))
+    assert check.ask_site(urls) == ("http", 200) and slept == [7]
 
 
 def test_wrong_host_name_is_not_skipped(tmp_path, monkeypatch):

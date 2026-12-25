@@ -50,12 +50,13 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 ## 0.11.0 (2026-12-25)
 
 `scrape-check` in GitHub Actions asks the site of the tested project before it runs the task (its health check URL; 10 s to connect,
-20 s to answer, a second try). In a box nothing changes. A project with `proxy` / `geo` and no health check: the root of `target`.
+20 s to answer, a second try after 5 s). In a box nothing changes. No health check, or one on another host than `target`: with
+`proxy` / `geo` the root of `target` is asked, without them nothing is asked.
 
 - No answer, or 401 / 403 on the health check URL, and the project has `proxy` or `geo`: SKIP with a warning on the run, exit code 0.
   The last line says SKIPPED. The task was not run.
-- No connection to the health check URL and the project has no `proxy` / `geo`: FAIL at once (before: FAIL after the task ran twice), because the pool
-  runs the project from the same runners.
+- No connection to the health check URL and the project has no `proxy` / `geo`: FAIL at once (before: FAIL after the
+  task ran twice), because the pool runs the project from the same runners.
 - Every other answer, a wrong host name, a TLS error, `--item`, or a proxy in the environment: the task runs as before.
 - `--require-site` runs the task in every case.
 
