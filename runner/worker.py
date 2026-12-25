@@ -280,30 +280,38 @@ _last_refetch = [0.0]
 def refetch_family(ctx, manifest, task, log):
     """Runner mode: the job checked the family out once, at its start. A task added to the family after that start is missing from
     its scrape.json: fetch the family's main again (at most once per REFETCH_EVERY_S), run scrape.json's setup commands when the
-    commit changed, and return the new manifest (else the one we have). Before this, such items were skipped by every job that
-    started before the push, until those jobs ended (civic-officials audit / bundle, 2026-11-13/14)."""
+    commit changed, and return the new manifest (else the one we have; also when a setup command failed: then the checkout goes back
+    and the next fetch tries again). Before this, such items were skipped by every job that started before the push, until those jobs
+    ended (civic-officials audit / bundle, 2026-11-13/14)."""
     src = Path(ctx.family_dir)
-    if not (src / ".git").exists() or time.time() - _last_refetch[0] < REFETCH_EVERY_S:
+    if not (src / ".git").is_dir() or time.time() - _last_refetch[0] < REFETCH_EVERY_S:
         return manifest
     _last_refetch[0] = time.time()
+    with open(src / ".git" / "refetch.lock", "w") as lock:       # the job's other workers share this checkout and its packages
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _refetch(src, manifest, task, log)
+
+
+def _refetch(src, manifest, task, log):
     old = _git(["rev-parse", "HEAD"], src).stdout.strip()
     r = _git(["fetch", "--depth", "1", "origin", "main"], src)
     if r.returncode:
         log(f"task {task!r} is not in scrape.json and the family could not be fetched again: {r.stderr.strip()[-200:]}")
         return manifest
     new = _git(["rev-parse", "FETCH_HEAD"], src).stdout.strip()
-    if new == old:
-        return manifest
-    r = _git(["reset", "--hard", "-q", "FETCH_HEAD"], src)
-    if r.returncode:
-        log(f"could not move the family checkout to {new[:12]}: {r.stderr.strip()[-200:]}")
-        return manifest
+    if new != old:
+        r = _git(["reset", "--hard", "-q", "FETCH_HEAD"], src)
+        if r.returncode:
+            log(f"could not move the family checkout to {new[:12]}: {r.stderr.strip()[-200:]}")
+            return manifest
     try:
         m = load_manifest(src)
     except (OSError, ValueError) as e:
         log(f"scrape.json at {new[:12]} can't be read ({e}); going back to {old[:12]}")
         _git(["reset", "--hard", "-q", old], src)
         return manifest
+    if new == old:                               # nothing new, or another worker of this job has moved the checkout already
+        return m
     log(f"task {task!r} was not in scrape.json: family moved {old[:12]} -> {new[:12]}; running its setup again")
     env = dict(os.environ)
     env.pop("SCRAPE_HUB_TOKEN", None)                # setup commands never need the hub
@@ -311,7 +319,9 @@ def refetch_family(ctx, manifest, task, log):
         if isinstance(cmd, str):
             r = _call(["bash", "-c", cmd], SETUP_TIMEOUT_S, cwd=src, env=env)
             if r.returncode:
-                log(f"setup step failed after the fetch ({cmd[:120]}): {(r.stderr or r.stdout).strip()[-300:]}")
+                log(f"setup step failed after the fetch ({cmd[:120]}): {(r.stderr or r.stdout).strip()[-300:]}; going back to {old[:12]}")
+                _git(["reset", "--hard", "-q", old], src)
+                return manifest
     return m
 
 
