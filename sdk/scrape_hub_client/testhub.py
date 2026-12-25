@@ -320,6 +320,9 @@ class TestHub:
             return {"urls": out, "expires_in": 900, "store": "test"}
         if what == "read-urls":
             return {"urls": {k: f"{self.url}/_store/{quote(k)}" for k in doc.get("keys", [])}, "expires_in": 900}
+        if what == "known-records":                  # which of these record ids the project has (the hub reads at most 2,000)
+            store = self.state["records"].get(proj, {})
+            return {"known": [i for i in map(str, (doc.get("ids") or [])[:2000]) if i in store]}
         raise Reject(404, f"the hub has no endpoint {what!r} (a family-app extra; the test hub doesn't know your family's app)")
 
     def _store(self, h, method, key, body):

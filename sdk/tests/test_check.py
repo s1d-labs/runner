@@ -1,6 +1,7 @@
 """The local stand-in hub and scrape-check: a good family passes, broken ones fail with the right checks. No internet needed: the
 "site" is a local HTTP server."""
 import json
+import socket
 import sys
 import textwrap
 import threading
@@ -135,3 +136,144 @@ def test_bad_manifest_and_pool_entry_fail(tmp_path, site):
     assert check.main(["--dir", str(d), "--items", "1", "--timeout", "30"]) == 1
     failed = {r["check"] for r in json.loads((d / ".scrape-check/report.json").read_text()) if r["level"] == "FAIL"}
     assert "task crawl" in failed
+
+
+# -- a site that does not answer this runner (GitHub Actions) ------------------------------------------------------------------------
+@pytest.fixture
+def dead_site():
+    """dead_site(kind) -> url of a local "site": "closed" (nothing listens), "full" (connect timeout), "mute" (connects, no answer)."""
+    socks = []
+
+    def make(kind):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        if kind == "closed":
+            srv.close()
+            return f"http://127.0.0.1:{port}"
+        socks.append(srv)
+        srv.listen(0 if kind == "full" else 16)
+        for _ in range(4 if kind == "full" else 0):                  # fill the backlog: the kernel drops the next connection attempts
+            c = socket.socket()
+            c.setblocking(False)
+            c.connect_ex(srv.getsockname())
+            socks.append(c)
+        return f"http://127.0.0.1:{port}"
+
+    yield make
+    for s in socks:
+        s.close()
+
+
+@pytest.fixture
+def status_site():
+    """status_site(code) -> url of a local site that answers every request with this status."""
+    servers = []
+
+    def make(code):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        servers.append(srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{srv.server_port}"
+
+    yield make
+    for s in servers:
+        s.shutdown()
+
+
+def run_check(tmp_path, monkeypatch, site, *args, proxy="", probe=True, actions=True):
+    """scrape-check on the demo family: (exit code, did the task run, {level of the site row}); items always point at `site`."""
+    monkeypatch.setattr(check, "SITE_TIMEOUT", (0.5, 0.5))
+    monkeypatch.setattr(check, "SITE_WAIT", 0)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true") if actions else monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    d = family(tmp_path, site)
+    f = d / "setup_family.py"
+    text = f.read_text().replace('target="127.0.0.1"', f'target="{site.split("//")[1]}", proxy="{proxy}"')
+    f.write_text(text if probe else text.replace('probe="demo:site"', "probe=None"))
+    (d / "crawl.py").write_text(GOOD.replace("timeout=10", "timeout=1"))
+    code = check.main(["--dir", str(d), "--items", "1", "--pause", "0", "--no-rerun", "--timeout", "60", *args])
+    rows = json.loads((d / ".scrape-check/report.json").read_text())
+    return code, any(r["check"].startswith("[run 1]") for r in rows), {r["level"] for r in rows if r["check"] == "site answers this runner"}
+
+
+@pytest.mark.parametrize("probe", [True, False])
+@pytest.mark.parametrize("kind", ["closed", "full", "mute"])
+def test_silent_site_of_a_proxy_project_is_skipped_on_actions(tmp_path, monkeypatch, capsys, dead_site, kind, probe):
+    assert run_check(tmp_path, monkeypatch, dead_site(kind), proxy="IN", probe=probe) == (0, False, {"SKIP"})
+    out = capsys.readouterr().out.splitlines()
+    assert [l for l in out if l.startswith("::warning ")] and out[-1].startswith("SKIPPED, the scraper was not verified")
+
+
+@pytest.mark.parametrize("kind", ["closed", "full"])
+def test_unreachable_site_of_a_plain_project_fails_at_once(tmp_path, monkeypatch, dead_site, kind):
+    assert run_check(tmp_path, monkeypatch, dead_site(kind)) == (1, False, {"FAIL"})
+
+
+@pytest.mark.parametrize("kind,probe", [("mute", True), ("closed", False)])
+def test_plain_project_runs_the_task_when_the_site_is_slow_or_has_no_health_check(tmp_path, monkeypatch, dead_site, kind, probe):
+    assert run_check(tmp_path, monkeypatch, dead_site(kind), probe=probe) == (1, True, set())
+
+
+@pytest.mark.parametrize("args,actions", [(["--require-site"], True), ([], False)])
+def test_no_skip_when_strict_or_outside_actions(tmp_path, monkeypatch, dead_site, args, actions):
+    assert run_check(tmp_path, monkeypatch, dead_site("closed"), *args, proxy="IN", actions=actions) == (1, True, set())
+
+
+@pytest.mark.parametrize("proxy", ["", "IN"])
+def test_a_health_check_on_another_host_decides_nothing(tmp_path, monkeypatch, dead_site, site, proxy):
+    """The health check url is dead, the host the task works on answers: the task runs and passes."""
+    dead = dead_site("closed").replace("127.0.0.1", "localhost")
+    real = check.run_setup
+
+    def setup(d, *a):
+        f = d / "setup_family.py"
+        f.write_text(f.read_text().replace(f'"url": "{site}/", "expect"', f'"url": "{dead}/", "expect"'))
+        assert dead in f.read_text()
+        return real(d, *a)
+
+    monkeypatch.setattr(check, "run_setup", setup)
+    assert run_check(tmp_path, monkeypatch, site, proxy=proxy) == (0, True, set())
+
+
+def test_a_second_try_counts(monkeypatch, status_site, dead_site):
+    """A site that comes back between the two tries is a site that answers."""
+    urls = [dead_site("closed")]
+    monkeypatch.setattr(check, "SITE_WAIT", 7)
+    real, slept = check.requests.get, []
+    monkeypatch.setattr(check.time, "sleep", slept.append)
+    monkeypatch.setattr(check.requests, "get", lambda url, **k: real(status_site(200) if slept else url, **k))
+    assert check.ask_site(urls) == ("http", 200) and slept == [7]
+
+
+def test_wrong_host_name_is_not_skipped(tmp_path, monkeypatch):
+    assert run_check(tmp_path, monkeypatch, "http://no-such-host.invalid", proxy="IN") == (1, True, set())
+
+
+def test_a_task_with_its_own_proxy_is_not_skipped(tmp_path, monkeypatch, dead_site):
+    dead = dead_site("closed")
+    assert run_check(tmp_path, monkeypatch, dead, "--env", f"HTTP_PROXY={dead}", proxy="IN") == (1, True, set())
+
+
+@pytest.mark.parametrize("status,proxy,probe,want", [
+    (500, "IN", True, (1, True, set())),            # a broken site is not a silent one
+    (403, "IN", True, (0, False, {"SKIP"})),        # the health check url is refused from here
+    (403, "IN", False, (1, True, set())),           # the root of a host says 403 for other reasons
+    (403, "", True, (1, True, set())),
+])
+def test_a_site_that_answers_runs_the_task(tmp_path, monkeypatch, status_site, status, proxy, probe, want):
+    crawl = 'r = requests.get(it["payload"]["url"], timeout=10)'
+    monkeypatch.setitem(globals(), "GOOD", GOOD.replace(crawl, crawl + "; r.raise_for_status()"))
+    assert run_check(tmp_path, monkeypatch, status_site(status), proxy=proxy, probe=probe) == want
+
+
+def test_a_good_proxy_project_still_passes_on_actions(tmp_path, monkeypatch, site):
+    assert run_check(tmp_path, monkeypatch, site, proxy="IN") == (0, True, set())

@@ -47,6 +47,20 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
+## 0.16.0 (not released)
+
+`scrape-check` in GitHub Actions asks the site of the tested project before it runs the task (its health check URL; 10 s to connect,
+20 s to answer, a second try after 5 s). In a box nothing changes. No health check, or one on another host than `target`: with
+`proxy` / `geo` the root of `target` is asked, without them nothing is asked.
+
+- No answer, or 401 / 403 on the health check URL, and the project has `proxy` or `geo`: SKIP with a warning on the run, exit code 0.
+  The last line says SKIPPED. The task was not run.
+- No connection to the health check URL and the project has no `proxy` / `geo`: FAIL at once (before: FAIL after the
+  task ran twice), because the pool runs the project from the same runners.
+- Every other answer, a wrong host name, a TLS error, `--item`, or a proxy in the environment: the task runs as before.
+- `--require-site` runs the task in every case.
+- The test hub answers `known-records` like the hub, so a task that uses `HubClient.known()` passes `scrape-check`.
+
 ## 0.15.0 (not released)
 
 Existing task scripts run unchanged. `scrape-check` is about 30 s faster for a script that sleeps 30 s while paused, and about 55 s

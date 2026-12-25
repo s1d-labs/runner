@@ -10,19 +10,32 @@ task's command from scrape.json exactly as the pool runner does (same env vars, 
 project, with the hub reporting "paused" for the first seconds. Then it reruns the same items. Real pages are fetched (N of them,
 twice), so the check also shows the scraper works against the live site. Results: one line per check (PASS / WARN / FAIL),
 exit code 1 if anything failed; details in .scrape-check/ (report.json, records.jsonl, uploads/, task logs).
+
+In GitHub Actions the site is asked first, twice (the project's health check url, if it is on the target host). No answer, and the
+project is set up for proxy / geo "IN" (set_pool): SKIP, a warning on the run, exit code 0 - the runner can't reach the site, so
+nothing was verified. No connection for a project without proxy / geo: FAIL at once, because the pool runs it from the same runners.
+--require-site: never ask.
 """
 import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import requests
+from urllib3.exceptions import NewConnectionError
 
 from .testhub import FAMILY_RE, TestHub
 
 TASK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+SITE_TIMEOUT = (10, 20)          # seconds to connect, seconds to answer (one try)
+PROXY_VARS = ("https_proxy", "http_proxy", "all_proxy", "scrape_proxy")
+SITE_WAIT = 5                    # seconds before the second try (a refused connection fails in no time)
 
 
 class Report:
@@ -31,7 +44,7 @@ class Report:
 
     def add(self, level, check, detail=""):
         self.rows.append({"level": level, "check": check, "detail": detail})
-        colour = {"PASS": "32", "WARN": "33", "FAIL": "31"}.get(level) if sys.stdout.isatty() else None
+        colour = {"PASS": "32", "WARN": "33", "SKIP": "33", "FAIL": "31"}.get(level) if sys.stdout.isatty() else None
         mark = f"\033[{colour}m{level}\033[0m" if colour else level
         print(f"  {mark}  {check}" + (f": {detail}" if detail else ""), flush=True)
 
@@ -42,6 +55,10 @@ class Report:
     @property
     def failed(self):
         return any(r["level"] == "FAIL" for r in self.rows)
+
+    @property
+    def skipped(self):
+        return any(r["level"] == "SKIP" for r in self.rows)
 
 
 def load_manifest(d, rep):
@@ -129,6 +146,59 @@ def check_entries(m, hub, family, rep):
             problems.append("empty queue")
         level = "FAIL" if any(not p.startswith(("name doesn't", "empty queue")) for p in problems) else ("WARN" if problems else "PASS")
         rep.add(level, f"project {name}", "; ".join(problems) or f"task {s['task']}, target {s['target']}, {len(q)} queue items")
+
+
+def ask_site(urls):
+    """Ask the urls in turn, twice, until one answers: ("http", status), ("unclear", why) for a wrong host name or a TLS error (the
+    task shows what is wrong), ("silent", why) when a connection opened but no answer came, ("unreachable", why) when none opened."""
+    kind, why = "unreachable", ""
+    for n, url in enumerate([*urls, *urls]):
+        if n == len(urls):
+            time.sleep(SITE_WAIT)
+        try:
+            socket.getaddrinfo(urlsplit(url).hostname, None)
+            with requests.get(url, timeout=SITE_TIMEOUT, allow_redirects=False, stream=True,
+                              headers={"User-Agent": "Mozilla/5.0 (s1d-labs scrape-check)"}) as r:
+                return "http", r.status_code
+        except requests.exceptions.SSLError as e:
+            return "unclear", type(e).__name__
+        except (requests.ConnectionError, requests.Timeout) as e:
+            refused = isinstance(getattr(e.args[0] if e.args else None, "reason", None), NewConnectionError)
+            why = "no connection" if refused else type(e).__name__
+            if not refused and not isinstance(e, requests.ConnectTimeout):
+                kind = "silent"
+        except (OSError, ValueError) as e:                       # wrong host name, not a url
+            return "unclear", type(e).__name__
+    return kind, why
+
+
+def site_answers(rep, hub, family, project, extra):
+    """Before the task, in GitHub Actions: False when the task can't work because the site doesn't answer this runner (SKIP or FAIL)."""
+    s = hub.state["projects"][project]["settings"]
+    target = s.get("target")
+    env = {**os.environ, **(s.get("env") or {}), **extra}
+    if not target or target == "manual" or any(v and k.lower() in PROXY_VARS for k, v in env.items()):
+        return True                                              # no site to ask, or the task has its own way to it: just run it
+    elsewhere = s.get("proxy") or s.get("geo")                   # the pool doesn't run it from a plain GitHub runner
+    url = next((t["url"] for t in hub.state["probes"].get(family, []) if t["name"] == s.get("probe")), None)
+    if url and urlsplit(url).hostname != target.lower().split(":")[0]:
+        url = None                                               # the health check asks another host than the task does: it proves nothing
+    if not url and not elsewhere:
+        return True                                              # target can be only a label or a bare domain: no ground for a FAIL
+    kind, why = ask_site([url] if url else [f"https://{target}/", f"http://{target}/"])
+    if kind == "http" and not (elsewhere and url and why in (401, 403)):
+        return True
+    if kind == "unclear" or (kind == "silent" and not elsewhere):
+        return True
+    answer = f"HTTP {why}" if kind == "http" else f"no answer ({why})"
+    if elsewhere:
+        rep.add("SKIP", "site answers this runner", f"{url or target}: {answer}; the pool reaches it from {elsewhere}, this runner is not "
+                "there: the task was NOT run (--require-site runs it anyway)")
+        print(f"::warning title=scrape-check skipped::{project}: {url or target}: {answer}. The scraper was not verified.".replace("%", "%25"), flush=True)
+    else:
+        rep.add("FAIL", "site answers this runner", f"{url}: {answer}; the pool runs this project from the same GitHub runners. "
+                "Does the site only answer from India? Then give set_pool proxy=\"IN\"")
+    return False
 
 
 def run_task(d, m, hub, family, project, task, env_extra, items_n, pause_s, timeout, out, label):
@@ -235,6 +305,7 @@ def main(argv=None):
     ap.add_argument("--pause", type=float, default=5, help="seconds the hub reports 'paused' at the start (default 5; 0 = off)")
     ap.add_argument("--no-rerun", action="store_true", help="skip the second run (stable record ids)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds one task run may take (default 600)")
+    ap.add_argument("--require-site", action="store_true", help="GitHub Actions: run the task even when the site doesn't answer (never SKIP)")
     ap.add_argument("--json", action="store_true", help="print the report as JSON at the end")
     a = ap.parse_args(argv)
     d = Path(a.dir).resolve()
@@ -274,6 +345,8 @@ def main(argv=None):
         if not rep.ok(n > 0, "queue items to run", f"{n} of {len(queue)} in {project}", f"{project} has no queue items"):
             return finish(rep, out, a)
         extra = dict(e.split("=", 1) for e in a.env if "=" in e)
+        if os.environ.get("GITHUB_ACTIONS") == "true" and not a.item and not a.require_site and not site_answers(rep, hub, family, project, extra):
+            return finish(rep, out, a)
         print(f"\nrunning task {task!r} on {n} item(s) of {project} (fetches real pages) ...")
         code, secs, events = run_task(d, m, hub, family, project, task, extra, n, a.pause, a.timeout, out, "run 1")
         first = judge_run(rep, hub, project, code, secs, events, n, a.pause, out, "run 1")
@@ -305,7 +378,7 @@ def finish(rep, out, a):
     (out / "report.json").write_text(json.dumps(rep.rows, indent=1, ensure_ascii=False))
     fails = sum(r["level"] == "FAIL" for r in rep.rows)
     warns = sum(r["level"] == "WARN" for r in rep.rows)
-    print(f"\n{'FAILED' if fails else 'OK'}: {fails} failed, {warns} warning(s). Details: {out}/ (report.json, records.jsonl, task logs)")
+    print(f"\n{'FAILED' if fails else 'SKIPPED, the scraper was not verified' if rep.skipped else 'OK'}: {fails} failed, {warns} warning(s). Details: {out}/ (report.json, records.jsonl, task logs)")
     if a.json:
         print(json.dumps(rep.rows, ensure_ascii=False))
     return 1 if fails else 0
