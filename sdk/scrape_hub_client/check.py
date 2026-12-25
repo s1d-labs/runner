@@ -212,7 +212,8 @@ def run_task(d, m, hub, family, project, task, env_extra, items_n, pause_s, time
     env.update({k: str(v) for k, v in (s.get("env") or {}).items()})
     env.update(env_extra)
     env.update({"SCRAPE_POOL_PROJECT": project, "SCRAPE_POOL_TARGET": str(s.get("target") or ""), "SCRAPE_JOB_INDEX": "0",
-                "SCRAPE_TOTAL_JOBS": "1", "SCRAPE_MAX_HOURS": f"{max(timeout, 600) / 3600:.3f}"})
+                "SCRAPE_TOTAL_JOBS": "1", "SCRAPE_MAX_HOURS": f"{max(timeout, 600) / 3600:.3f}",
+                "SCRAPE_HEARTBEAT_S": "1"})           # see the end of the test pause at once, not up to 30 s later
     t = time.time()
     with open(out / f"task-{label}.log", "w") as log:
         try:
@@ -267,6 +268,9 @@ def judge_run(rep, hub, project, code, secs, events, items_n, pause_s, out, labe
            f"all {len(failed_keys)} failed; errors: {errors}" if failed_keys else "no item was marked done")
     recs = {rid: r for rid, r in hub.state["records"].get(project, {}).items() if r["run"] in {e["run"] for e in runs}}
     rep.ok(bool(recs), f"[{label}] stores records", f"{len(recs)} record(s)", "no records stored (hub.record(id, data))", warn=not done_keys)
+    lost = hub.state["metrics"].get(project, {}).get("record_rejected", 0)
+    if lost:
+        rep.add("FAIL", f"[{label}] every record can be stored", f"{lost:.0f} not stored (NaN, a datetime, broken text); log: {tail(log)}")
     fetched = sum((e.get("fetched") or 0) for e in completes if e["status"] == "done")
     if done_keys and fetched == 0:
         rep.add("WARN", f"[{label}] fetched counts", "complete(..., fetched=n) wasn't given; the dashboard's progress and ETAs use it")
