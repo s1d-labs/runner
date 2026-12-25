@@ -55,6 +55,11 @@ class CountingRelay:
             return
         u.settimeout(None)
         c.settimeout(None)
+        for s in (c, u):
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)     # pass small writes on at once, do not wait for an ACK
+            except OSError:
+                pass
         with self._lock:
             self.conns += 1
         done = threading.Event()
