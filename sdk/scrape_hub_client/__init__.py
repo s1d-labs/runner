@@ -31,16 +31,18 @@ HubClient in a task's --local mode) and `ca_bundle()` (certifi + public intermed
 """
 import hashlib
 import http.cookiejar
+import math
+import os
 import random
 import re
-import os
+import secrets
 import threading
 import time
 from collections import Counter, deque
 
 import requests
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 __all__ = ["HubClient", "PoolClient", "HubError", "HubRejected", "register_project", "seed_queue", "list_queue", "replace_queue", "set_pool", "set_probes",
            "LocalHub", "stop_flag", "timed_request", "timed_get", "timed_post", "count_request", "ca_bundle"]
 
@@ -73,6 +75,14 @@ def _heartbeat_s():
         return 30.0
 
 
+def _hub_wait_s():
+    """300, or SCRAPE_HUB_WAIT_S (0-3600; scrape-check sets 0: its hub runs beside the task). A pool job drops SCRAPE_* names from a project's env."""
+    try:
+        return min(3600.0, max(0.0, float(os.environ.get("SCRAPE_HUB_WAIT_S") or 300)))
+    except ValueError:
+        return 300.0
+
+
 class _Auth:
     def __init__(self, hub_url=None):
         self.settings = dict(DEFAULT_SETTINGS)
@@ -103,9 +113,14 @@ class _Auth:
                     return self._tok
                 time.sleep(min(30, 2 ** i) * (0.5 + random.random()))
 
+    # The calls of a run whose failure ends the task: while the hub is away (a deploy or restart takes 15 s and more) they are tried for this long.
+    HUB_WAIT_S = _hub_wait_s()
+    _patient = re.compile(r"^/api/v1/runs(/\d+/(claim|complete|batches|finish|upload-urls))?$")
+
     def call(self, method, path, body=None, retries=4):
-        last = None
-        for i in range(retries):
+        last, i, end = None, -1, time.monotonic() + self.HUB_WAIT_S
+        while True:
+            i, away = i + 1, False
             try:
                 headers = {"Authorization": f"Bearer {self.token()}"}
                 if os.environ.get("SCRAPE_HUB_TOKEN"):
@@ -122,13 +137,21 @@ class _Auth:
                 last = HubError(f"hub {path}: {r.status_code}", r.status_code, r.text[:200])
                 if r.status_code in (400, 409, 413, 507):   # as final as the four above, but not a HubRejected: a full bucket (507)
                     raise last                              # must not look like one bad item to callers that catch HubRejected
+                away = r.status_code in (502, 503, 504) or 520 <= r.status_code <= 530
+                if away and '"detail"' in r.text[:200]:     # the hub itself says 503, for example "object storage is not configured"
+                    away = False
             except requests.RequestException as e:
                 if isinstance(e, requests.exceptions.InvalidJSONError) and not isinstance(e, requests.exceptions.JSONDecodeError):
                     raise                                   # our body can't be encoded (NaN); a garbled answer is still retried
-                last = e
+                last, away = e, isinstance(e, (requests.ConnectionError, requests.Timeout))
             if i < retries - 1:
                 time.sleep(2 ** i)
-        raise last
+            elif away and method == "POST" and self._patient.match(path) and time.monotonic() < end:
+                if i == retries - 1:
+                    print(f"[hub] no answer from the hub ({type(last).__name__}); trying again for up to {self.HUB_WAIT_S // 60} minutes", flush=True)
+                time.sleep(min(20, 2 ** min(i, 10)) * random.uniform(0.5, 1.5))     # not all runners at the same moment
+            else:
+                raise last
 
 
 def register_project(name, title="", unit_label="item", record_label="record", expected_units=0, expected_records=0, hub_url=None):
@@ -238,9 +261,13 @@ class HubClient(_Auth):
         self.metrics = Counter()
         self.failures, self.cleared = [], []
         self._storage = _storage_session()
-        self.run_id = self.call("POST", "/api/v1/runs", {
+        run = self.call("POST", "/api/v1/runs", {
             "project": project, "job_index": job_index, "total_jobs": total_jobs,
-            "egress_ip": self._egress_ip(), "note": note})["run_id"]
+            "egress_ip": self._egress_ip(), "note": note})
+        self.run_id = run["run_id"]
+        if run.get("live"):
+            print(f"[hub] warning: another client of this workflow run reports as slice {job_index} of {project} right now. Two clients with one job_index share "
+                  "a run: when one closes it, the other's items go to somebody else. Give each its own job_index (not a restart? then check it).", flush=True)
         self._stop = threading.Event()
         self._beat_sending = threading.Lock()     # held while the heartbeat thread sends a batch; close() waits for it
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
@@ -275,7 +302,15 @@ class HubClient(_Auth):
             self.blocked += n
 
     def metric(self, name, value=1):
-        """Count anything: hub.metric("captcha_fail"). Names are a-z 0-9 - _ ; `x_ok` / `x_fail` pairs show a success rate."""
+        """Count anything: hub.metric("captcha_fail"). Names are a-z 0-9 - _ ; `x_ok` / `x_fail` pairs show a success rate. A value that is
+        not a finite number is left out: it cannot be sent, and it blocked every later batch of the run."""
+        try:
+            value = value if type(value) is int else float(value)
+            if not math.isfinite(value):
+                raise ValueError("not finite")
+        except (TypeError, ValueError, OverflowError) as e:
+            print(f"[hub] metric {_text(name)[:64]} left out: {_text(value)[:60]} is no number ({type(e).__name__})", flush=True)
+            return
         with self.lock:
             self.metrics[name] += value
 
@@ -344,7 +379,8 @@ class HubClient(_Auth):
                 try:
                     # sorted: two runs that write the same ids then lock them in the same order (a repeated id keeps its last value)
                     self.call("POST", f"/api/v1/runs/{self.run_id}/batches",
-                              {"records": sorted(part, key=lambda r: str(r["record_id"])), **(counts or {}), "latency_ms": getattr(self, "_last_ms", 0)})
+                              {"records": sorted(part, key=lambda r: str(r["record_id"])), **(counts or {}), "latency_ms": getattr(self, "_last_ms", 0),
+                               "request_id": secrets.token_hex(8)})      # the same on every try of this call, so that the hub counts it once
                 except HubRejected as e:
                     if e.status != 422 or not part:
                         raise
@@ -423,14 +459,21 @@ class HubClient(_Auth):
         retry_failed=True also hands out windows that failed a few minutes ago once nothing is pending (never while the target
         is down). After the call, `hub.queue` is {"pending": n, "claimed": n, "retry": n} for the whole project, so a runner that
         gets nothing can tell "all done" from "others are working, or failed windows are waiting to be retried"."""
-        out = self.call("POST", f"/api/v1/runs/{self.run_id}/claim", {"project": self.project, "limit": limit, "steal": steal, "retry_failed": retry_failed})
+        # request_id: when the answer comes too late, the next try gets the same items (else they stay claimed and nobody works on them)
+        out = self.call("POST", f"/api/v1/runs/{self.run_id}/claim", {"project": self.project, "limit": limit, "steal": steal, "retry_failed": retry_failed,
+                                                                      "request_id": secrets.token_hex(8)})
         self.queue = out.get("queue", {})
         return out["items"]
 
     def complete(self, keys, status="done", error="", fetched=None):
+        keys = list(keys)
         self.flush()
-        self.call("POST", f"/api/v1/runs/{self.run_id}/complete",
-                  {"keys": list(keys), "status": status, "error": error, "fetched": fetched})
+        out = self.call("POST", f"/api/v1/runs/{self.run_id}/complete",
+                        {"keys": keys, "status": status, "error": error, "fetched": fetched})
+        lost = (out or {}).get("not_held")
+        if lost:
+            print(f"[hub] {len(lost)} of {len(keys)} items were not changed, this run no longer holds them (another runner has them, or they are done): "
+                  + ", ".join(_text(k)[:60] for k in lost[:5]), flush=True)
 
     def extra(self, name, body):
         """Call an endpoint of this run's family app through the hub (POST /api/v1/runs/<run>/<name>; see docs/family-apps.md in
@@ -668,13 +711,16 @@ class PoolClient(_Auth):
         self.reason = ""
         self.last = {}
 
-    def assign(self, family, job_index=0, total_jobs=1, worker="", retries=4):
+    def assign(self, family, job_index=0, total_jobs=1, worker="", retries=4, exit_code=None, error=""):
         """The next assignment as a dict ({"family", "project", "task", "target", "env", "args", "max_minutes"}), or None when the
         hub has nothing for this worker; then `self.reason` is the hub's reason ("wait" = ask again later, "done" = stop).
         Raises HubRejected when the hub refuses this caller, else the last error: after `retries` failed
-        attempts, or at once when it is final (400, 409, 413, 507)."""
-        out = self.call("POST", "/api/v1/pool/assign", {"family": family, "job_index": int(job_index),
-                                                        "total_jobs": int(total_jobs), "worker": str(worker)[:200]}, retries=retries)
+        attempts, or at once when it is final (400, 409, 413, 507). exit_code, error: how the last assignment's task ended, so that
+        the hub gives this worker another project for a while and shows the reason on the project's card."""
+        body = {"family": family, "job_index": int(job_index), "total_jobs": int(total_jobs), "worker": str(worker)[:200]}
+        if exit_code is not None:
+            body.update(exit_code=int(exit_code), error=_text(error)[:300])
+        out = self.call("POST", "/api/v1/pool/assign", body, retries=retries)
         self.last = out if isinstance(out, dict) else {}
         work = self.last.get("work")
         self.reason = "" if work else str(self.last.get("reason") or "")

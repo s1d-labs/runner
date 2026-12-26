@@ -638,3 +638,82 @@ def test_flush_says_whether_it_sent_something(monkeypatch):
     assert c.flush() is True and len(stored) == 2                # two calls
     c.record("bad", {"v": float("nan")})
     assert c.flush() is True and c.flush() is False              # the report of the bad record went out with the first of the two
+
+
+class FlakyHub:
+    """answers: what the hub does with each call, in order: an exception, or (status, text); then 200 {}."""
+
+    def __init__(self, monkeypatch, *answers):
+        self.answers, self.bodies, self.clock = list(answers), [], 0.0
+        monkeypatch.setenv("SCRAPE_HUB_TOKEN", "x")
+        monkeypatch.setattr(shc.time, "sleep", self.sleep)
+        monkeypatch.setattr(shc.time, "monotonic", lambda: self.clock)
+        self.auth = shc._Auth("https://hub.test")
+        self.auth.s = self
+
+    def sleep(self, s):
+        self.clock += s
+
+    def request(self, method, url, json=None, headers=None, timeout=None):
+        self.bodies.append(json)
+        a = self.answers.pop(0) if self.answers else (200, "{}")
+        if isinstance(a, Exception):
+            raise a
+
+        class R:
+            status_code, text = a
+
+            def json(self):
+                return globals()["json"].loads(self.text)
+        return R()
+
+
+@pytest.mark.parametrize("away", [shc.requests.ConnectionError("refused"), shc.requests.ReadTimeout("slow"), (502, "<html>"), (530, "error 1033")])
+def test_a_hub_restart_does_not_end_a_task(monkeypatch, away):
+    monkeypatch.setattr(shc._Auth, "HUB_WAIT_S", 300)
+    hub = FlakyHub(monkeypatch, *[away] * 9)
+    assert hub.auth.call("POST", "/api/v1/runs/5/claim", {}) == {} and 15 < hub.clock < 300
+    hub = FlakyHub(monkeypatch, *[away] * 999)
+    with pytest.raises((shc.requests.RequestException, shc.HubError)):
+        hub.auth.call("POST", "/api/v1/runs/5/complete", {})
+    assert 270 < hub.clock < 340
+
+
+@pytest.mark.parametrize("path, answer", [("/api/v1/runs/5/heartbeat", shc.requests.ConnectionError("x")), ("/api/v1/pool/assign", (502, "")), ("/api/v1/runs/5/claim", (500, "")),
+                                          ("/api/v1/runs/5/upload-urls", (503, '{"detail":"object storage is not configured on the hub"}'))])
+def test_other_calls_and_answers_are_tried_four_times_as_before(monkeypatch, path, answer):
+    monkeypatch.setattr(shc._Auth, "HUB_WAIT_S", 300)
+    hub = FlakyHub(monkeypatch, *[answer] * 99)
+    with pytest.raises((shc.requests.RequestException, shc.HubError)):
+        hub.auth.call("POST", path, {})
+    assert len(hub.bodies) == 4 and hub.clock == 7
+
+
+def test_every_try_of_a_claim_or_batch_has_the_same_id_and_the_next_call_another(monkeypatch):
+    hub = FlakyHub(monkeypatch, shc.requests.ReadTimeout("slow"), (200, '{"items": []}'), (200, '{"items": []}'), shc.requests.ReadTimeout("slow"))
+    c = make_client(monkeypatch, [])
+    c.call, c.project = hub.auth.call, "p"
+    c.claim(), c.claim()
+    c.record("a", {})
+    c.flush()
+    ids = [b["request_id"] for b in hub.bodies]
+    assert ids[0] == ids[1] != ids[2] and ids[3] == ids[4] and len(set(ids)) == 3
+
+
+def test_a_metric_that_is_no_number_does_not_block_the_run(monkeypatch, capsys):
+    import decimal
+    sent = []
+    c = make_client(monkeypatch, [])
+    c.call = lambda method, path, body=None, retries=4: sent.append(body) or {}
+    for v in (float("nan"), float("inf"), "x", None, decimal.Decimal("NaN")):
+        c.metric("bad", v)
+    c.metric("ok"), c.metric("ok", decimal.Decimal("1.5")), c.metric("ok", True)
+    c.flush()
+    assert sent[0]["metrics"] == {"ok": 3.5} and capsys.readouterr().out.count("metric bad left out") == 5
+
+
+def test_complete_says_which_items_the_run_lost(monkeypatch, capsys):
+    c = make_client(monkeypatch, [])
+    c.call = lambda method, path, body=None, retries=4: {"ok": True, "changed": 1, "not_held": ["b"]}
+    c.complete(k for k in ["a", "b"])
+    assert "1 of 2 items were not changed" in capsys.readouterr().out

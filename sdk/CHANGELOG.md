@@ -47,6 +47,22 @@ Never move or delete an `sdk-vX.Y.Z` tag.
 | `sdk-v0.10.0` | `0908465` | 2026-11-12 |
 | `sdk-stable` | `a53fc08` (client 0.10.0; worker counts proxy traffic through a local relay and reports it per lease; before: `5ed6bdc` 2026-11-15) | 2026-11-19 |
 
+## 0.18.0 (not released)
+
+Needs nothing from the hub: an older hub ignores the new fields. The parts marked (hub) work once the hub has the matching change.
+
+- While the hub is away (no connection, or 502, 503, 504 and 520-530 from the proxy in front of it), the calls whose failure ends a task are
+  tried for up to 5 minutes, with random waits: start of a run, `claim`, `complete`, `flush`, `close`, upload links. Before, it was 7 seconds,
+  and a hub restart of 15 seconds ended every running task. `SCRAPE_HUB_WAIT_S` sets another time; `scrape-check` sets 0.
+- `claim()` and `flush()` send an id that stays the same when the call is tried again (hub): a claim whose answer came too late gives the same
+  items again, and a batch counts once.
+- `hub.metric()` leaves out a value that is not a finite number, with a printed line. Before, it blocked every later batch of the run.
+- `complete()` prints which items the run no longer holds (hub). `HubClient()` prints a warning when another client reports with the same
+  `job_index` in the same workflow run (hub).
+- `PoolClient.assign()` takes `exit_code` and `error`: how the worker's last task ended (hub).
+- Worker: it sends the exit code and the last line of a task (hub), prints the hub's reason when it waits or ends, and stops a task whose proxy
+  takes no connections and is down for the hub too (hub); the next assignment has another proxy.
+
 ## 0.17.0 (not released)
 
 - `hub.failure()` and `hub.clear_failure()` put `kind` and `key` in a form the hub takes. Before, one refused failure (a kind with a
