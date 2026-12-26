@@ -90,3 +90,48 @@ def test_a_clone_that_takes_too_long_leaves_nothing_behind(tmp_path, monkeypatch
     logs = []
     assert worker.ensure_family("fam", tmp_path / "families", logs.append) is None
     assert "could not clone" in logs[0] and not (tmp_path / "families/fam/src").exists()
+
+
+def test_a_dead_proxy_stops_the_task_before_it_fails_every_item(tmp_path, monkeypatch, ctx):
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]                      # nothing listens there
+    asked = []
+    ctx.pool = SimpleNamespace(call=lambda method, path, body, retries=4: asked.append((path, body)) or {"ok": False})
+    ctx.worker_name = "r/1"
+    (tmp_path / "t.py").write_text("""
+import os, socket, time, urllib.parse
+p = urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+for i in range(200):
+    s = socket.create_connection((p.hostname, p.port)); s.recv(1); s.close(); time.sleep(0.1)
+""")
+    work = {"task": "t", "project": "p", "proxy": {"url": f"http://u:secret@127.0.0.1:{port}", "label": "in-01"}}
+    t = time.monotonic()
+    assert worker.run_task(work, ctx, {"tasks": {"t": ["python", "t.py"]}}, tmp_path) != 0
+    assert ctx.proxy_dead and time.monotonic() - t < 10
+    assert asked[0] == ("/api/v1/proxy/report", {"label": "in-01", "worker": "r/1"}) and "secret" not in str(ctx.logs)
+
+
+def test_the_hub_hears_how_the_last_task_ended(tmp_path, monkeypatch):
+    (tmp_path / "scrape.json").write_text('{"family": "f", "tasks": {"bad": ["bash", "-c", "echo; echo boom http://u:pw@h/x; exit 3"], "good": ["true"]}}')
+    asks, logs = [], []
+
+    class Pool:
+        def __init__(self, hub):
+            self.reason, self.last = "", {}
+
+        def assign(self, family, job_index=0, total_jobs=1, worker="", **last):
+            asks.append(last)
+            if len(asks) < 4:
+                return {"family": "f", "project": "p", "task": ["bad", "nope", "good"][len(asks) - 1]}
+            self.reason, self.last = ("wait" if len(asks) == 4 else "done"), {"detail": "bucket b is full"}
+    monkeypatch.setattr(worker, "PoolClient", Pool)
+    monkeypatch.setattr(worker, "_sleep", lambda s, ctx: None)
+    monkeypatch.setattr(worker, "refetch_family", lambda ctx, manifest, task, log: manifest)
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    monkeypatch.setattr("builtins.print", lambda *a, **kw: logs.append(" ".join(map(str, a))))
+    assert worker.main(["--family", "f", "--family-dir", str(tmp_path)]) == 0
+    assert asks == [{}, {"exit_code": 3, "error": "boom http://***@h/x"}, {"exit_code": 2, "error": "no command for task 'nope' in scrape.json"},
+                    {"exit_code": 0, "error": ""}, {}]
+    assert any("no work yet (bucket b is full)" in x for x in logs)

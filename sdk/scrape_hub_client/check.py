@@ -213,7 +213,8 @@ def run_task(d, m, hub, family, project, task, env_extra, items_n, pause_s, time
     env.update(env_extra)
     env.update({"SCRAPE_POOL_PROJECT": project, "SCRAPE_POOL_TARGET": str(s.get("target") or ""), "SCRAPE_JOB_INDEX": "0",
                 "SCRAPE_TOTAL_JOBS": "1", "SCRAPE_MAX_HOURS": f"{max(timeout, 600) / 3600:.3f}",
-                "SCRAPE_HEARTBEAT_S": "1"})           # see the end of the test pause at once, not up to 30 s later
+                "SCRAPE_HEARTBEAT_S": "1",            # see the end of the test pause at once, not up to 30 s later
+                "SCRAPE_HUB_WAIT_S": "0"})            # the hub of this check runs beside the task: one that does not answer is a fault
     t = time.time()
     with open(out / f"task-{label}.log", "w") as log:
         try:

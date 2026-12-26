@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 REPORT_EVERY_S = 300
 BUF = 65536
+DEAD_AFTER = 3
 
 
 class CountingRelay:
@@ -23,6 +24,8 @@ class CountingRelay:
         self.connect_timeout = connect_timeout
         self.up = self.down = self.conns = 0
         self._sent = (0, 0, 0)
+        self.unreachable = 0                 # connections in a row that the proxy did not take
+        self.dead = threading.Event()        # set after DEAD_AFTER of those: the worker asks the hub to check the proxy
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -52,7 +55,13 @@ class CountingRelay:
             u = socket.create_connection(self.upstream, timeout=self.connect_timeout)
         except OSError:
             c.close()                       # the task sees a refused proxy connection, as it would without the relay
+            with self._lock:
+                self.unreachable += 1
+                if self.unreachable >= DEAD_AFTER:
+                    self.dead.set()
             return
+        with self._lock:
+            self.unreachable = 0
         u.settimeout(None)
         c.settimeout(None)
         for s in (c, u):

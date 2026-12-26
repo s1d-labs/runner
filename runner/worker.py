@@ -80,6 +80,8 @@ class Ctx:
         self.child = None
         self.pool = None            # set by the loops: used to report proxy traffic (relay.py)
         self.worker_name = ""       # the name this worker gives the hub in /api/v1/pool/assign
+        self.why = ""               # the last task's last line, or why it could not run: for the hub, when it failed
+        self.proxy_dead = False     # the last task was stopped because its proxy is down
 
     def minutes_left(self):
         return (self.deadline - time.time()) / 60
@@ -109,6 +111,7 @@ class Ctx:
             p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  bufsize=1, errors="replace", start_new_session=True)
         except (OSError, ValueError) as e:       # no such command, a NUL in the env: this task fails, the worker goes on
+            self.why = f"could not start {cmd[0]!r}: {type(e).__name__}"
             self.log(f"could not start {cmd[0]!r}: {type(e).__name__}: {e}")
             return 127
         self.child = p
@@ -118,6 +121,8 @@ class Ctx:
 
         def show():
             for line in p.stdout:
+                if line.strip():
+                    self.why = re.sub(r"//[^/@\s]+@", "//***@", line.strip())[:300]        # no password of a proxy
                 print(f"{self.prefix()}  | {line.rstrip()}", flush=True)
         reader = threading.Thread(target=show, daemon=True)
         reader.start()
@@ -188,8 +193,10 @@ def load_manifest(family_dir):
 def run_task(work, ctx, manifest, family_dir=None, python=None):
     """Run the family's command for this assignment's task; returns its exit code (2 when the assignment can't be run)."""
     task = work.get("task") or work.get("stage") or ""
+    ctx.why, ctx.proxy_dead = "", False
     cmd = (manifest.get("tasks") or {}).get(task)
     if not cmd:
+        ctx.why = f"no command for task {task!r} in scrape.json"
         ctx.log(f"no command for task {task!r} in scrape.json (has {sorted(manifest.get('tasks') or {})}); skipping")
         return 2
     extra = work.get("args") or []
@@ -222,6 +229,8 @@ def run_task(work, ctx, manifest, family_dir=None, python=None):
     label = str(proxy.get("label") or "")
     reporter = threading.Thread(target=_report_loop, args=(ctx, counter, label, stop), daemon=True)
     reporter.start()
+    if ctx.pool is not None and hasattr(ctx.pool, "call"):
+        threading.Thread(target=_watch_proxy, args=(ctx, counter, label, stop), daemon=True).start()
     try:
         return ctx.run(argv, family_dir or ctx.family_dir, env, minutes)
     finally:
@@ -253,6 +262,30 @@ def _report(ctx, counter, label):
 def _report_loop(ctx, counter, label, stop):
     while not stop.wait(relay.REPORT_EVERY_S):
         _report(ctx, counter, label)
+
+
+ASK_AGAIN_S = 60
+
+
+def _watch_proxy(ctx, counter, label, stop):
+    """A proxy that takes no connections fails every open item within seconds: ask the hub to check it, and when it is down for the hub too, stop
+    the task. The worker then gets another proxy with its next assignment."""
+    while not stop.is_set():
+        if not counter.dead.wait(1):
+            continue
+        try:
+            ok = ctx.pool.call("POST", "/api/v1/proxy/report", {"label": label, "worker": ctx.worker_name}, retries=1).get("ok", True)
+        except Exception as e:  # noqa: BLE001 - an older hub (404), or no answer: the task goes on
+            ctx.log(f"could not ask the hub about proxy {label} ({type(e).__name__})")
+            ok = True
+        if not ok and not stop.is_set():
+            ctx.log(f"proxy {label} is down")
+            ctx.proxy_dead = True
+            if ctx.child is not None:
+                ctx._stop_child(ctx.child, "its proxy is down")
+            return
+        counter.dead.clear()
+        stop.wait(ASK_AGAIN_S)
 
 
 def _signal_group(p, sig):
@@ -462,7 +495,7 @@ class FakePool:
     def __init__(self, family, task, env):
         self.family, self.task, self.env, self.given, self.reason = family, task, env, False, ""
 
-    def assign(self, family, job_index=0, total_jobs=1, worker=""):
+    def assign(self, family, job_index=0, total_jobs=1, worker="", **last):
         if self.given:
             self.reason = "done"
             return None
@@ -530,13 +563,14 @@ def main(argv=None):
     ctx.pool, ctx.worker_name = (None if args.hub_fake else pool), worker
     log(f"family {args.family}, hub {'(fake)' if args.hub_fake else ctx.hub}, worker {worker}, until {args.max_hours} h")
     errors = failures = done = 0
+    last = {}           # how the last task ended, for the hub: it gives this worker another project first, and shows the reason
     while not STOP.is_set():
         if ctx.minutes_left() < (0 if args.dry_run else MIN_LEFT_MINUTES):
             log(f"deadline reached after {done} assignments")
             return 0
         try:
-            work = pool.assign(args.family, job_index=args.job_index, total_jobs=args.total_jobs, worker=worker)
-            errors = 0
+            work = pool.assign(args.family, job_index=args.job_index, total_jobs=args.total_jobs, worker=worker, **last)
+            errors, last = 0, {}
         except HubRejected as e:
             log(f"the hub refused this worker: {e}. Is this repository registered on the hub's Runners page?")
             return 3
@@ -549,10 +583,10 @@ def main(argv=None):
         if work is None:
             if pool.reason == "wait":
                 wait = random.uniform(WAIT_MIN, WAIT_MAX)
-                log(f"no work yet (wait); asking again in {wait:.0f} s")
+                log(f"no work yet ({getattr(pool, 'last', {}).get('detail') or 'wait'}); asking again in {wait:.0f} s")
                 _sleep(wait, ctx)
                 continue
-            log(f"no more work ({pool.reason or 'no reason given'}); {done} assignments done")
+            log(f"no more work ({pool.reason or 'no reason given'}: {getattr(pool, 'last', {}).get('detail', '')}); {done} assignments done")
             return 0
         family = work.get("family") or args.family
         if family != args.family:
@@ -564,6 +598,10 @@ def main(argv=None):
                 manifest = refetch_family(ctx, manifest, task, log)
             rc = run_task(work, ctx, manifest)
         done += 1
+        if ctx.proxy_dead:
+            log("asking for work with another proxy")
+            continue
+        last = {"exit_code": rc, "error": ctx.why if rc else ""}
         if rc == 0:
             failures = 0
         elif not STOP.is_set():
